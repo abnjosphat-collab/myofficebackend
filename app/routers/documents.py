@@ -146,7 +146,8 @@ async def search_documents(
     added_from: Optional[str] = None, added_to: Optional[str] = None, min_size: Optional[int] = Query(None, ge=0),
     max_size: Optional[int] = Query(None, ge=0), tags: Optional[str] = None, uploader: Optional[str] = None,
     names_only: bool = False, sort: Optional[str] = None, dir: Optional[str] = None,
-    limit: int = Query(300, ge=1, le=MAX_SEARCH_ROWS), current_user: dict = Depends(get_current_user),
+    limit: int = Query(300, ge=1, le=MAX_SEARCH_ROWS), offset: int = Query(0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     require_upgrade(supabase)
     terms = search_terms(q)
@@ -157,7 +158,8 @@ async def search_documents(
         if unfiled:
             # Unfiled files sit outside every subtree: a scoped search of
             # them is honestly empty.
-            return {"items": [], "total": 0, "limit": limit, "truncated": False, "terms": terms}
+            return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                    "truncated": False, "has_more": False, "terms": terms}
         sub_ids = scope_subtree_ids(await run_in_threadpool(lambda: load_folders(supabase)), scope)
     try:
         folder_ids: Optional[List[str]] = None
@@ -185,7 +187,11 @@ async def search_documents(
                 query, terms=terms, folder_ids=folder_ids, unfiled=unfiled, trashed=trashed, types=types, exts=exts,
                 starred=starred, added_from=added_from, added_to=added_to, min_size=min_size, max_size=max_size, tags=tags,
                 uploader=uploader, names_only=names_only)
-            return query.order(column, desc=descending).order("id", desc=True).limit(limit).execute()
+            # The page is cut in the database (offset first, then the limit), over the total (column, id-desc) order,
+            # so paging is stable: page N ends where page N+1 begins, with no gaps or repeats while nothing changes.
+            # A relevance search is still re-sorted per page only (below): a better match sitting past this page's
+            # window is missed until that ranking moves into SQL, so relevance + offset is best-effort.
+            return query.order(column, desc=descending).order("id", desc=True).range(offset, offset + limit - 1).execute()
 
         result = await run_in_threadpool(run)
     except Exception as e:
@@ -194,10 +200,11 @@ async def search_documents(
     rows = response_rows(result)
     if by_relevance and terms:
         rows.sort(key=lambda r: -relevance(r, terms))  # stable: newest first among equals
-    total = result.count if isinstance(result.count, int) else len(rows)
+    total = result.count if isinstance(result.count, int) else offset + len(rows)
     return {
         "items": [{**shown(r), "found_inside": found_inside(r, terms)} for r in rows],
-        "total": total, "limit": limit, "truncated": total > len(rows), "terms": terms,
+        "total": total, "limit": limit, "offset": offset, "truncated": total > len(rows),
+        "has_more": offset + len(rows) < total, "terms": terms,
     }
 
 
