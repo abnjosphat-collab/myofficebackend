@@ -24,7 +24,8 @@ router = APIRouter()
 
 class OvertimeCreate(BaseModel):
     employee_name: str = Field(..., min_length=1)
-    employee_id: str = Field(..., min_length=1)
+    employee_id: Optional[str] = None
+    employee_db_id: Optional[int] = Field(default=None, gt=0)
     position: str = Field(..., min_length=1)
     # Was silently dropped on every save before this — the form has always sent it
     # (autofilled from the employee picker), but this model never declared the field,
@@ -63,6 +64,12 @@ class OvertimeCreate(BaseModel):
     # (current_quantity stays a Stores-department function, per explicit product
     # decision). unit_price is whatever the Spares register listed at pick time.
     spares_used: Optional[List[Dict[str, Any]]] = None
+
+    @validator("employee_db_id", always=True)
+    def validate_employee_reference(cls, value, values):
+        if value is None and not (values.get("employee_id") or "").strip():
+            raise ValueError("Pick an employee or enter their mine number.")
+        return value
 
     @validator('hours', always=True)
     def validate_has_duration(cls, v, values):
@@ -193,13 +200,31 @@ _LIST_COLUMNS = (
 )
 
 
+def _employee_link_available() -> bool:
+    return has_columns(supabase, "overtime", ("employee_db_id",))
+
+
+def _link_columns(columns: str) -> str:
+    return columns + ",employee_db_id" if _employee_link_available() else columns
+
+
+def _overtime_row(row: dict) -> dict:
+    # Keep the API mine-number field a string even though numberless records
+    # store SQL NULL so the legacy mine-number foreign key still applies.
+    decoded = decode_json_fields(row, ["spares_used"])
+    if "employee_id" in decoded and decoded["employee_id"] is None:
+        decoded["employee_id"] = ""
+    return decoded
+
+
 def _get_overtime(status, overtime_type, employee_id, current_user):
     """Read scope and all pages in a worker, without large signature images."""
     person_ids = person_ids_for(supabase, current_user)
     try:
         logger.info("Fetching overtime data...")
         decisions = ("approved_by", "approved_at", "rejected_by", "rejected_at")
-        columns = _LIST_COLUMNS
+        linked = _employee_link_available()
+        columns = _LIST_COLUMNS + (",employee_db_id" if linked else "")
         if has_columns(supabase, "overtime", decisions):
             columns += "," + ",".join(decisions)
 
@@ -211,7 +236,7 @@ def _get_overtime(status, overtime_type, employee_id, current_user):
                 q = q.eq("overtime_type", overtime_type)
             if employee_id:
                 q = q.eq("employee_id", employee_id)
-            q = apply_list_scope(q, current_user, "overtime", supabase, person_ids)
+            q = apply_list_scope(q, current_user, "overtime", supabase, person_ids, legacy_link_only=not linked)
             return q.order("created_at", desc=True).order("id", desc=True)
 
         # Supabase PostgREST caps each request at 1000 rows — a single unbounded
@@ -237,7 +262,7 @@ def _get_overtime(status, overtime_type, employee_id, current_user):
 
         # The list is the whole register on a slow link: leave each row's drawn approval signature (a data-URL image) out of it. Nothing on the list reads it back, and the single-record read below keeps the full row.
         logger.info(f"Returning {len(data)} records")
-        return [decode_json_fields({k: v for k, v in record.items() if k != 'approval_signature'}, ['spares_used']) for record in data]
+        return [_overtime_row({k: v for k, v in record.items() if k != 'approval_signature'}) for record in data]
 
     except httpx.TransportError as e:
         raise server_error(e, "Loading overtime", status_code=503)
@@ -258,20 +283,22 @@ def _get_overtime_by_id(overtime_id: int, current_user: dict):
         row = get_or_404(supabase, "overtime", overtime_id, detail="Overtime not found")
         assert_row_visible(current_user, "overtime", row, supabase,
                            person_ids_for(supabase, current_user), detail="Overtime not found")
-        return decode_json_fields(row, ['spares_used'])
+        return _overtime_row(row)
     except Exception as e:
         logger.error(f"Error fetching overtime {overtime_id}: {str(e)}")
         raise server_error(e, "Loading overtime")
 
 
-def _overlapping_request(employee_id: Optional[str], day: Optional[str], start: Optional[str], end: Optional[str], ignore_id: Any = None) -> Optional[Dict[str, Any]]:
+def _overlapping_request(employee_id: Optional[str], day: Optional[str], start: Optional[str], end: Optional[str], ignore_id: Any = None, *, employee_db_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Another live request of this person whose time overlaps the window, or None (also None when there is no window to compare)."""
-    if not (employee_id and day and start and end):
+    if not ((employee_id or employee_db_id) and day and start and end):
         return None
     dates = neighbour_dates(day)
     if not dates:
         return None
-    response = supabase.table("overtime").select("id,employee_name,date,start_time,end_time,status").eq("employee_id", employee_id).in_("date", dates).execute()
+    query = supabase.table("overtime").select("id,employee_name,date,start_time,end_time,status")
+    query = query.eq("employee_id", employee_id) if employee_id else query.eq("employee_db_id", employee_db_id)
+    response = query.in_("date", dates).execute()
     return find_conflict(rows(response), day, start, end, ignore_id)
 
 
@@ -285,21 +312,39 @@ async def create_overtime(overtime: OvertimeCreate, current_user: dict = Depends
 
 def _create_overtime(overtime: OvertimeCreate, current_user: dict):
     """Perform one save, preserving actor context and never replaying an uncertain write."""
-    if viewer_scope(current_user) is not None:
-        stamp_create(current_user, "overtime", {"employee_id": overtime.employee_id},
-                     supabase, person_ids_for(supabase, current_user))
     attempted_insert = None
     try:
+        person_link: dict[str, Any] = {"employee_id": overtime.employee_id}
+        scoped = viewer_scope(current_user) is not None
+        if scoped:
+            if overtime.employee_db_id is not None:
+                person_link["employee_db_id"] = overtime.employee_db_id
+            stamp_create(current_user, "overtime", person_link, supabase, person_ids_for(supabase, current_user))
+        employee_name = overtime.employee_name
+        if overtime.employee_db_id is not None:
+            if not _employee_link_available():
+                raise HTTPException(503, detail="Saving overtime without a mine number is temporarily unavailable.")
+            employees = rows(supabase.table("employees").select("id,employee_id,first_name,last_name,archived")
+                             .eq("id", overtime.employee_db_id).limit(1).execute())
+            if not employees or employees[0].get("archived"):
+                raise HTTPException(422, detail="Pick an active employee from the employee register.")
+            mine_number = employees[0].get("employee_id") or None
+            if overtime.employee_id and overtime.employee_id != mine_number:
+                raise HTTPException(422, detail="The mine number does not belong to the selected employee.")
+            person = employees[0]
+            person_link = {"employee_id": mine_number, "employee_db_id": person["id"]}
+            employee_name = " ".join(f"{person.get('first_name') or ''} {person.get('last_name') or ''}".split()) or employee_name
         logger.info(f"Creating overtime for: {overtime.employee_name}")
 
         # The browser only warns; this is the check that holds when a second laptop or a stale page submits the same time again.
-        clash = _overlapping_request(overtime.employee_id, overtime.date, overtime.start_time, overtime.end_time)
+        clash = _overlapping_request(person_link["employee_id"], overtime.date, overtime.start_time, overtime.end_time,
+                                     employee_db_id=person_link.get("employee_db_id"))
         if clash:
             raise HTTPException(status_code=409, detail=conflict_message(clash))
 
         data_to_insert = {
-            "employee_name": overtime.employee_name,
-            "employee_id": overtime.employee_id,
+            "employee_name": employee_name,
+            **person_link,
             "position": overtime.position,
             "department": overtime.department,
             "cost_centre": overtime.cost_centre,
@@ -327,7 +372,7 @@ def _create_overtime(overtime: OvertimeCreate, current_user: dict):
 
 
         if hasattr(response, 'data') and response.data:
-            created_data = decode_json_fields(rows(response)[0], ['spares_used'])
+            created_data = _overtime_row(rows(response)[0])
             logger.info(f"Successfully created overtime with ID: {created_data.get('id')}")
             return created_data
         else:
@@ -354,14 +399,15 @@ def _committed_overtime(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str,
     if payload is None:
         return None
     try:
+        identity_column = "employee_db_id" if payload.get("employee_db_id") else "employee_id"
         response = (supabase.table("overtime").select("*")
-                    .eq("employee_id", payload["employee_id"])
+                    .eq(identity_column, payload[identity_column])
                     .eq("date", payload["date"])
                     .eq("applied_date", payload["applied_date"])
                     .limit(2).execute())
         found = rows(response)
         if len(found) == 1:
-            return decode_json_fields(found[0], ['spares_used'])
+            return _overtime_row(found[0])
     except Exception:
         logger.warning("Could not reconcile the uncertain overtime insert", exc_info=True)
     return None
@@ -386,7 +432,7 @@ def _bulk_update_overtime_status(body: BulkStatusUpdate, current_user: dict):
         requested = len(ids)
         if viewer_scope(current_user) is not None:
             person_ids = person_ids_for(supabase, current_user)
-            targets = rows(supabase.table("overtime").select("id,employee_id,status").in_("id", ids).execute())
+            targets = rows(supabase.table("overtime").select(_link_columns("id,employee_id,status")).in_("id", ids).execute())
             ids = [t["id"] for t in targets if row_visible(current_user, "overtime", t, supabase, person_ids)]
         data_to_update: Dict[str, Any] = {"status": body.status, **decision_stamp(body.status, current_user)}
         if body.status == 'approved' and body.approval_signature is not None:
@@ -400,7 +446,7 @@ def _bulk_update_overtime_status(body: BulkStatusUpdate, current_user: dict):
                 .eq("status", "pending")
                 .execute()
             )
-            updated = [decode_json_fields(row, ['spares_used']) for row in rows(response)]
+            updated = [_overtime_row(row) for row in rows(response)]
         else:
             updated = []
         succeeded = len(updated)
@@ -425,7 +471,7 @@ async def bulk_edit_overtime(
     if not patch:
         raise HTTPException(status_code=422, detail="Nothing to change: unlock at least one field.")
     try:
-        existing = await run_in_threadpool(lambda: cast(List[Dict[str, Any]], (supabase.table("overtime").select("id,status,employee_id,date,start_time,end_time").in_("id", ids).execute()).data or []))
+        existing = await run_in_threadpool(lambda: cast(List[Dict[str, Any]], (supabase.table("overtime").select(_link_columns("id,status,employee_id,date,start_time,end_time")).in_("id", ids).execute()).data or []))
         hidden: set = set()
         if viewer_scope(current_user) is not None:
             person_ids = await run_in_threadpool(person_ids_for, supabase, current_user)
@@ -453,7 +499,7 @@ async def bulk_edit_overtime(
                 if not row or str(row.get("status") or "pending").lower() in INACTIVE_STATUSES:
                     continue
                 merged = {**row, **{k: patch[k] for k in ("date", "start_time", "end_time") if patch.get(k)}}
-                clash = await run_in_threadpool(_overlapping_request, row.get("employee_id"), merged.get("date"), merged.get("start_time"), merged.get("end_time"), ignore_id=i)
+                clash = await run_in_threadpool(_overlapping_request, row.get("employee_id"), merged.get("date"), merged.get("start_time"), merged.get("end_time"), ignore_id=i, employee_db_id=row.get("employee_db_id"))
                 if clash:
                     editable.remove(i)
                     errors.append(f"Request #{i} was not moved: {conflict_message(clash)}")
@@ -461,7 +507,7 @@ async def bulk_edit_overtime(
         if editable:
             response = await run_in_threadpool(lambda: supabase.table("overtime").update(patch).in_("id", editable).execute())
             updated_rows = cast(List[Dict[str, Any]], response.data or [])
-            updated = [decode_json_fields(row, ['spares_used']) for row in updated_rows]
+            updated = [_overtime_row(row) for row in updated_rows]
         got = {row.get("id") for row in updated}
         missing = [i for i in editable if i not in got]
         errors.extend(f"Request #{i} was not found." for i in missing)
@@ -491,6 +537,9 @@ async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorizati
         # field, not be silently dropped. See work_orders (backend edec24a).
         data_to_update = updated.model_dump(exclude_unset=True)
         assert_unchanged(existing_row, data_to_update.pop('expected_updated_at', None))
+        if existing_row.get("employee_db_id") is not None and "employee_id" in data_to_update:
+            if (data_to_update.pop("employee_id") or "") != (existing_row.get("employee_id") or ""):
+                raise HTTPException(422, detail="The employee link on this overtime request cannot be changed.")
 
         existing_status = (existing_row.get("status") or "pending").lower()
         if existing_status in _OT_LOCKED_STATUSES and data_to_update:
@@ -519,7 +568,7 @@ async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorizati
             if str(data_to_update["employee_id"]) not in person_ids["register"]:
                 raise HTTPException(status_code=404, detail="Overtime not found")
         if (moved or reopened) and str(merged.get('status') or 'pending').lower() not in INACTIVE_STATUSES:
-            clash = await run_in_threadpool(_overlapping_request, merged.get('employee_id'), merged.get('date'), merged.get('start_time'), merged.get('end_time'), ignore_id=overtime_id)
+            clash = await run_in_threadpool(_overlapping_request, merged.get('employee_id'), merged.get('date'), merged.get('start_time'), merged.get('end_time'), ignore_id=overtime_id, employee_db_id=merged.get('employee_db_id'))
             if clash:
                 raise HTTPException(status_code=409, detail=conflict_message(clash))
 
@@ -527,7 +576,7 @@ async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorizati
         response = await run_in_threadpool(lambda: supabase.table("overtime").update(data_to_update).eq("id", overtime_id).execute())
 
         if hasattr(response, 'data') and response.data:
-            return decode_json_fields(rows(response)[0], ['spares_used'])
+            return _overtime_row(rows(response)[0])
         else:
             raise server_error(RuntimeError("Supabase returned no row for the update"), "Updating overtime")
             
@@ -602,6 +651,8 @@ def _take_as_leave(overtime_id: int, body: TakeAsLeaveInput, current_user: dict)
         existing = (supabase.table("leaves").select("*").eq("overtime_id", overtime_id).execute()).data or []
         if existing:
             return {"created": False, "leave": existing[0]}
+        if not ot.get("employee_id"):
+            raise HTTPException(422, detail="Add the employee’s mine number in Personnel before recording leave in lieu.")
         # The lieu leave is real leave: it must not land on days the person already has leave.
         leave_clash = overlapping_leave(supabase, ot.get("employee_id"), body.start_date, body.end_date)
         if leave_clash:

@@ -105,6 +105,7 @@ class _FakeSupabase:
 @pytest.fixture
 def patch_supabase(monkeypatch):
     def _patch(responses):
+        monkeypatch.setattr(emp_mod, "has_columns", lambda *_: False)
         calls = []
         monkeypatch.setattr(emp_mod, "supabase", _FakeSupabase(calls, list(responses)))
         return calls
@@ -639,3 +640,20 @@ async def test_update_blank_to_blank_name_change_follows_nothing(patch_supabase)
     ])
     await update_employee(5, _employee(employee_id="", first_name="Jonathan"), current_user={"user_id": "u1"})
     assert [c for c in calls if c["table"] != "employees"] == []
+
+
+async def test_issuing_first_number_updates_linked_overtime_by_personnel_id(patch_supabase, monkeypatch):
+    calls = patch_supabase([
+        [{"id": 303, "employee_id": "", "first_name": "John", "last_name": "Doe", "designation": "Technician"}],
+        [],
+        [{"id": 303, "employee_id": "C303"}],
+        [],
+    ])
+    monkeypatch.setattr(emp_mod, "has_columns", lambda *_: True)
+    result = await update_employee(303, _employee(employee_id="C303"), current_user={"user_id": "u1"})
+
+    assert result["employee_id"] == "C303"
+    assert calls[-1]["table"] == "overtime"
+    assert calls[-1]["op"] == "update"
+    assert ("eq", "employee_db_id", 303) in calls[-1]["filters"]
+    assert calls[-1]["payload"] == {"employee_id": "C303"}

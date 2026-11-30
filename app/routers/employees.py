@@ -10,6 +10,7 @@ from app.cache import cached, invalidate_namespace, build_key, cache_get, cache_
 from app.db_helpers import fetch_all_pages, get_or_404
 from app.concurrency import assert_unchanged, touch
 from app.errors import server_error
+from app.audit import has_columns
 from app.scope import apply_list_scope, assert_row_visible, row_visible, stamp_create, viewer_scope, section_of, requested_department, exclude_separate_departments, SEPARATE_DEPARTMENTS
 import logging
 import re
@@ -286,6 +287,12 @@ def _follow_changed_employee(old: dict, new: dict) -> None:
         copies["ppe_records"]["department"] = new.get("department")
     if (new.get("section") or "").strip() != (old.get("section") or "").strip():
         copies["ppe_records"]["mine_section"] = new.get("section")
+    numberless_link = dict(copies["overtime"])
+    if new_id and new_id != old_id:
+        numberless_link["employee_id"] = new_id
+    if not old_id and numberless_link and old.get("id") is not None and has_columns(supabase, "overtime", ("employee_db_id",)):
+        supabase.table("overtime").update(numberless_link).eq("employee_db_id", old["id"]).execute()
+
     for table, payload in copies.items():
         # Copies are keyed by employee_id text: with a blank new id there is
         # no single person to attribute them to, so nothing follows.
@@ -293,13 +300,16 @@ def _follow_changed_employee(old: dict, new: dict) -> None:
             supabase.table(table).update(payload).eq("employee_id", new_id).execute()
 
 
-def _records_that_use(employee_id: str) -> list:
+def _records_that_use(employee_id: str, db_id: Optional[int] = None) -> list:
     """The tables that still hold records for this person (empty when none)."""
     used = []
     for table in _RECORDS_BY_EMPLOYEE_ID:
         found = _data(supabase.table(table).select("id").eq("employee_id", employee_id).limit(1).execute())
         if found:
             used.append(table)
+    if db_id is not None and "overtime" not in used and has_columns(supabase, "overtime", ("employee_db_id",)):
+        if _data(supabase.table("overtime").select("id").eq("employee_db_id", db_id).limit(1).execute()):
+            used.append("overtime")
     return used
 
 
@@ -634,7 +644,7 @@ async def delete_employee(id: int, current_user: dict = Depends(require_role('ma
         emp = existing_rows[0]
         name = f"{emp.get('first_name', '')} {emp.get('last_name', '')}".strip() or "Unknown"
 
-        if _records_that_use(emp['employee_id']):
+        if _records_that_use(emp['employee_id'], id):
             raise HTTPException(409, detail=f"{name} has overtime, leave or PPE records, so the record cannot be deleted. Archive the employee instead; that keeps the history.")
 
         supabase.table("employees").delete().eq("id", id).execute()

@@ -29,7 +29,7 @@ async def test_create_leaves_event_loop_available_during_database_save(monkeypat
             return SimpleNamespace(data=[{'id': 1, **self.payload}])
 
     monkeypatch.setattr(overtime, 'supabase', SimpleNamespace(table=lambda name: Query()))
-    monkeypatch.setattr(overtime, '_overlapping_request', lambda *args: None)
+    monkeypatch.setattr(overtime, '_overlapping_request', lambda *args, **kwargs: None)
     payload = overtime.OvertimeCreate(employee_name='Ann Alpha', employee_id='C001', position='Electrician',
                                       overtime_type='normal', date='2026-11-02', start_time='17:00', end_time='19:00')
     token = actor_probe.set('fixture-actor')

@@ -60,7 +60,8 @@ TABLES: dict[str, dict[str, Any]] = {
                           "open_values": ["General", None, ""]},
     # -- through person ----------------------------------------------------
     "leaves": {"rule": "person", "column": "employee_id", "id_kind": "register"},
-    "overtime": {"rule": "person", "column": "employee_id", "id_kind": "register"},
+    "overtime": {"rule": "person", "column": "employee_db_id", "id_kind": "db",
+                 "column2": "employee_id", "id_kind2": "register", "legacy_fallback": True},
     "timesheets": {"rule": "person", "column": "employee_id", "id_kind": "db"},
     "artisan_timesheets": {"rule": "person", "column": "employee_db_id", "id_kind": "db",
                               "column2": "employee_id", "id_kind2": "register"},
@@ -394,7 +395,7 @@ def _in_or_empty(query: Any, column: str, values: Any, int_column: bool) -> Any:
 
 
 def apply_list_scope(query: Any, user: Optional[dict], table: str, db: Any = None,
-                     person_ids: Optional[dict] = None) -> Any:
+                     person_ids: Optional[dict] = None, *, legacy_link_only: bool = False) -> Any:
     """Add the scope predicate to a list query. Unscoped viewers pass through
     untouched. "members" tables cannot be predicated in the query — the router
     filters those rows in Python with filter_rows()."""
@@ -423,6 +424,8 @@ def apply_list_scope(query: Any, user: Optional[dict], table: str, db: Any = Non
         if "json" in rule:
             raise RuntimeError(f"Table {table!r} keeps its person link in JSON — filters in Python (filter_rows), not in the query")
         bank = person_ids or scope_person_ids_for(db, scope)
+        if legacy_link_only and rule.get("legacy_fallback"):
+            return _in_or_empty(query, rule["column2"], bank["register"], False)
         if "column2" not in rule:
             ids = bank["db" if rule.get("id_kind") == "db" else "register"]
             return _in_or_empty(query, rule["column"], ids, rule.get("id_kind") == "db")

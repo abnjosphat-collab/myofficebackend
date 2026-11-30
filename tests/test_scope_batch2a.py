@@ -34,6 +34,7 @@ def _ot_store():
 @pytest.fixture
 def ot_client(monkeypatch):
     import app.routers.overtime as mod
+    monkeypatch.setattr(mod, "_employee_link_available", lambda: False)
     return mount_router(monkeypatch, mod, "/api/overtime", _ot_store())
 
 
@@ -43,6 +44,22 @@ def test_overtime_scoped_list_is_predicated(ot_client):
     assert resp.status_code == 200
     assert [r["id"] for r in resp.json()] == [1]
     assert ("in", "employee_id", ["C1001"]) in _predicates(ot_client)
+
+
+def test_overtime_scope_includes_linked_rows_and_legacy_numbers(monkeypatch):
+    import app.routers.overtime as mod
+    store = _ot_store()
+    store["overtime"] += [
+        {"id": 3, "employee_db_id": 1, "employee_id": None, "status": "pending"},
+        {"id": 4, "employee_db_id": 2, "employee_id": "C1001", "status": "pending"},
+    ]
+    monkeypatch.setattr(mod, "_employee_link_available", lambda: True)
+    client = mount_router(monkeypatch, mod, "/api/overtime", store)
+    client.as_user(SCOPED)
+    response = client.get("/api/overtime")
+    assert response.status_code == 200
+    assert {row["id"] for row in response.json()} == {1, 3}
+    assert client.get("/api/overtime/4").status_code == 404
 
 
 def test_overtime_unscoped_list_query_is_unchanged(ot_client):
