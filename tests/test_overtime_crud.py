@@ -93,6 +93,8 @@ class _Query:
             return _Resp(self.cfg.get("update_return"))
         if self._op == "delete":
             return _Resp(self.cfg.get("delete_return", [{"id": 1}]))
+        if self.table_name == "employees":
+            return _Resp(self.cfg.get("employee_return"))
         return _Resp(self.cfg.get("select_return"))
 
 
@@ -102,7 +104,7 @@ class _FakeSupabase:
         self.cfg = cfg
 
     def table(self, name):
-        assert name == "overtime"
+        assert name == "overtime" or (name == "employees" and "employee_return" in self.cfg)
         return _Query(name, self.state, self.cfg)
 
 
@@ -303,7 +305,7 @@ class _PagingSupabase:
         self.pages = pages
 
     def table(self, name):
-        assert name == "overtime"
+        assert name == "overtime" or (name == "employees" and "employee_return" in self.cfg)
         return _PagingQuery(self.state, self.pages)
 
 
@@ -1056,3 +1058,48 @@ async def test_bulk_edit_times_travel_as_a_valid_pair():
     # Hours still cannot be bulk-typed directly.
     with pytest.raises(ValidationError):
         BulkEditUpdate(ids=[1], hours=3)
+
+
+@pytest.mark.parametrize("scope", [None, "Mechanical"])
+async def test_create_overtime_links_numberless_employee(patch_supabase, monkeypatch, scope):
+    monkeypatch.setattr(overtime_mod, "_employee_link_available", lambda: True)
+    monkeypatch.setattr(overtime_mod, "person_ids_for", lambda *_: {"db": {303}, "register": set(), "names": set()})
+    fake = patch_supabase({
+        "employee_return": [{"id": 303, "employee_id": "", "first_name": "Riley", "last_name": "Morgan"}],
+        "insert_return": [{"id": 7, "employee_id": None, "employee_db_id": 303}],
+    })
+    user = {**CURRENT_USER, "scope": scope}
+    request = _create_input(employee_id="", employee_db_id=303, start_time="17:00", end_time="19:00")
+    result = await create_overtime(request, current_user=user)
+
+    assert result["employee_id"] == ""
+    assert result["employee_db_id"] == 303
+    assert any(("employee_db_id", 303) in call["filters"] for call in fake.state["calls"] if call["table"] == "overtime")
+    insert = next(call["payload"] for call in fake.state["calls"] if call["op"] == "insert")
+    assert insert["employee_id"] is None
+    assert insert["employee_db_id"] == 303
+    assert insert["employee_name"] == "Riley Morgan"
+
+
+async def test_create_numberless_overtime_refuses_out_of_scope_link(patch_supabase, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "person_ids_for", lambda *_: {"db": {304}, "register": set(), "names": set()})
+    fake = patch_supabase({})
+    user = {**CURRENT_USER, "scope": "Mechanical", "role": "editor"}
+    request = _create_input(employee_id="", employee_db_id=303)
+    with pytest.raises(HTTPException, match="Not found") as exc:
+        await create_overtime(request, current_user=user)
+    assert exc.value.status_code == 404
+    assert fake.state["calls"] == []
+
+
+async def test_create_numberless_overtime_checks_existing_window(patch_supabase, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "_employee_link_available", lambda: True)
+    request = _create_input(employee_id="", employee_db_id=303, start_time="17:00", end_time="19:00")
+    fake = patch_supabase({
+        "employee_return": [{"id": 303, "employee_id": ""}],
+        "select_return": [{"id": 8, "date": request.date, "start_time": "18:00", "end_time": "20:00", "status": "approved"}],
+    })
+    with pytest.raises(HTTPException) as exc:
+        await create_overtime(request, current_user=CURRENT_USER)
+    assert exc.value.status_code == 409
+    assert [c for c in fake.state["calls"] if c["op"] == "insert"] == []
