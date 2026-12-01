@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from postgrest.types import CountMethod
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -210,10 +210,31 @@ async def search_documents(
 
 # ── Upload ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+def _duplicate_receipt(doc_id: str, digest: Optional[str],
+                       folders: List[Dict[str, Any]], scope: Any) -> Dict[str, Any]:
+    """The saved receipt for a file that is already in this folder, for a retry that carries an idempotency key.
+
+    A lost response must reconcile to the original row, not to a 409 and never to a second row or blob: the caller
+    replays the same bytes and gets back what the first attempt saved. Matching is content-addressed (identical bytes
+    in the same folder are the same file, whatever name the retry carries); a per-key record that could also refuse
+    "same key, different bytes" waits on a dedicated idempotency store and is deliberately not built here.
+    """
+    existing = _get_doc(doc_id)
+    elsewhere = [r for r in response_rows(supabase.table("documents").select("id,name,folder_path,folder_ref").eq("content_hash", digest).is_("deleted_at", "null").limit(4).execute()) if r["id"] != doc_id]
+    if scope is not None:
+        # "Also in" must not name files outside the viewer's subtree; the
+        # limit(4) above can only under-report, never leak.
+        ids = set(scope_subtree_ids(folders, scope))
+        elsewhere = [r for r in elsewhere if r.get("folder_ref") and str(r["folder_ref"]) in ids]
+    return {**shown(existing), "duplicate": True,
+            "also_in": [{"id": r["id"], "name": r["name"], "folder_path": r["folder_path"]} for r in elsewhere[:3]]}
+
+
 @router.post("/upload")
 async def upload_document(
     file: UploadFile = File(...), name: str = Form(""), description: str = Form(""), folder_id: str = Form(""),
     tags: str = Form(""), current_user: dict = Depends(get_current_user),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     require_upgrade(supabase)
     scope = viewer_scope(current_user)
@@ -237,6 +258,9 @@ async def upload_document(
 
     same = _copy_in(folder_ref, digest)
     if same:
+        if idempotency_key:
+            # A retry replaying the same bytes after a lost response: hand back the saved receipt, not a refusal.
+            return _duplicate_receipt(str(same["id"]), digest, folders, scope)
         raise HTTPException(status_code=409, detail=f"This exact file is already in this folder as “{same['name']}”.")
     display_name = unique_display_name(clean_display_name(name, original_name), _names_in(folder_ref))
     storage_path = f"{folder_ref or 'unfiled'}/{uuid_module.uuid4()}.{ext}"
@@ -268,6 +292,12 @@ async def upload_document(
             supabase.storage.from_(BUCKET).remove([storage_path])
         except Exception as cleanup:
             logger.error("Could not remove the orphaned upload %s: %s", storage_path, cleanup)
+        if idempotency_key and getattr(e, "code", None) == "23505":
+            # Two uploads of the same bytes landed together and the database kept the first: the retry still gets
+            # the winner's receipt, and the loser's blob is already removed above, so no duplicate row or blob.
+            winner = _copy_in(folder_ref, digest)
+            if winner is not None:
+                return _duplicate_receipt(str(winner["id"]), digest, folders, scope)
         raise server_error(e, "Saving the document")
 
     log_activity(supabase, current_user, "upload", saved["id"], name=display_name, folder=row["folder_path"], size=len(content))
@@ -277,7 +307,7 @@ async def upload_document(
         # limit(4) above can only under-report, never leak.
         ids = set(scope_subtree_ids(folders, scope))
         elsewhere = [r for r in elsewhere if r.get("folder_ref") and str(r["folder_ref"]) in ids]
-    return {**shown(saved), "also_in": [{"id": r["id"], "name": r["name"], "folder_path": r["folder_path"]} for r in elsewhere[:3]]}
+    return {**shown(saved), "duplicate": False, "also_in": [{"id": r["id"], "name": r["name"], "folder_path": r["folder_path"]} for r in elsewhere[:3]]}
 
 
 # ── Edit and move ────────────────────────────────────────────────────────────────────────────────────────────────────
