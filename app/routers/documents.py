@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from postgrest.types import CountMethod
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -34,7 +35,7 @@ from app.documents_support import (
     LIST_COLUMNS, apply_filters, found_inside, get_folder, is_uuid, load_folders, log_activity, relevance, require_upgrade, shown,
 )
 from app.errors import server_error
-from app.scope import assert_row_visible, scope_subtree_ids, viewer_scope, scope_value
+from app.scope import assert_row_visible, row_visible, scope_subtree_ids, viewer_scope, scope_value
 from app.supabase_client import supabase
 from app.uploads import read_and_validate_upload
 
@@ -591,6 +592,49 @@ async def document_activity(doc_id: str, current_user: dict = Depends(get_curren
         return rows
     except Exception as e:
         raise server_error(e, "Loading the history")
+
+
+# ── File content: a short-lived signed address, never the stored file itself ───────────────────────────────────────────
+
+@router.get("/{doc_id}/content")
+async def document_content(
+    doc_id: str,
+    version: Optional[str] = None,
+    disposition: str = Query("inline", pattern="^(inline|attachment)$"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Send the browser to a short-lived signed address for the stored file (302).
+
+    The storage path is always resolved server-side from the version row: the browser only names the file and,
+    optionally, the version it wants. Only the current version is kept on the document row, so omit `version` (or
+    repeat the document id) for the file as it is now; anything else is an unknown version (404). `disposition`
+    chooses how the file opens: `inline` shows it in the page, `attachment` downloads it under its stored name.
+    The saved `file_url`/`print_copy_url` fields and uploads are unchanged (transition period).
+    """
+    require_upgrade(supabase)
+    try:
+        doc = _get_doc(doc_id)
+        if viewer_scope(current_user) is not None and not row_visible(current_user, "documents", doc, supabase):
+            raise HTTPException(status_code=403, detail="You do not have access to this file.")
+        if version is not None and version != doc["id"]:
+            raise HTTPException(status_code=404, detail="Unknown document version.")
+        path = doc.get("storage_path")
+        if not path:
+            raise HTTPException(status_code=404, detail="No stored file for this document.")
+        bucket = supabase.storage.from_(BUCKET)
+        try:
+            if disposition == "attachment":
+                signed = bucket.create_signed_url(path, 3600, {"download": doc.get("name") or True})
+            else:
+                signed = bucket.create_signed_url(path, 3600)
+        except Exception as e:
+            raise server_error(e, "Preparing the file")
+        url = (signed or {}).get("signedURL") or (signed or {}).get("signedUrl")
+        if not url:
+            raise server_error(ValueError("storage returned no signed URL"), "Preparing the file")
+        return RedirectResponse(url=url, status_code=302)
+    except Exception as e:
+        raise server_error(e, "Preparing the file")
 
 
 # ── Reading the words out of files that were uploaded before this existed ────────────────────────────────────────────
