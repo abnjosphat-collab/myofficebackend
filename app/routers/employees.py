@@ -211,6 +211,14 @@ def _data(response) -> list:
     return response.data if hasattr(response, 'data') else response
 
 
+def _employment_filtered(query, employment_type: Optional[str]):
+    """Narrow a personnel query to one employment type (e.g. NEC), or leave it
+    untouched when no type was asked for — the filter is purely additive."""
+    if employment_type:
+        return query.eq("employment_type", employment_type)
+    return query
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 # NOTE: health/status and search/{query} are declared BEFORE /{id} so FastAPI
 #       matches them first (they contain non-integer path segments).
@@ -310,25 +318,29 @@ async def bulk_normalize_employees(body: BulkNormalizeRequest, current_user: dic
 
 @router.get("")
 @router.get("/")
-async def get_employees(department: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
+async def get_employees(department: Optional[str] = Query(None), employment_type: Optional[str] = None, current_user: dict = Depends(get_current_user)):
     """Return all employees. Separate departments (Mining) are left out unless
     the request says ?department=Mining — admins and managers only, everyone
     else gets 403. Any other department value filters to it, as before.
-    Manual build_key() caching (not @cached): the department slicer is part
-    of the key."""
+    ?employment_type=NEC narrows to one employment type (N07 roster filter),
+    combinable with the department slicer. Manual build_key() caching (not
+    @cached): both slicers are part of the key."""
     try:
         scope = viewer_scope(current_user)
         if scope is not None:
             rows = await run_in_threadpool(lambda: fetch_all_pages(
                 lambda start, end: apply_list_scope(
-                    supabase.table("employees").select("*")
-                    .order("employee_id", desc=False).order("id", desc=False),
+                    _employment_filtered(
+                        supabase.table("employees").select("*")
+                        .order("employee_id", desc=False).order("id", desc=False),
+                        employment_type),
                     current_user, "employees").range(start, end).execute()
             ))
             return [_dates_from_db(e) for e in rows] if rows else []
         asked = requested_department(current_user, department)
         wanted = asked or (department.strip() if isinstance(department, str) and department.strip() else None)
-        cache_key = build_key("employees", _fn="get_employees", department=asked or wanted or "__default__")
+        cache_key = build_key("employees", _fn="get_employees", department=asked or wanted or "__default__",
+                              employment_type=employment_type or "__all__")
         hit = await cache_get(cache_key)
         if hit is not None:
             return hit
@@ -337,6 +349,7 @@ async def get_employees(department: Optional[str] = Query(None), current_user: d
             query = query.eq("department", wanted)
         else:
             query = exclude_separate_departments(query)
+        query = _employment_filtered(query, employment_type)
         rows = await run_in_threadpool(lambda: fetch_all_pages(
             lambda start, end: query.range(start, end).execute()
         ))

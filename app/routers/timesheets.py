@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Query, Depends
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from datetime import datetime, date
@@ -8,7 +9,7 @@ from app.aggregation import count_by
 from app.db_helpers import apply_date_range, fetch_all_pages, get_or_404
 from app.serialization import encode_json_fields, decode_json_fields
 from app.errors import server_error
-from app.concurrency import assert_unchanged
+from app.concurrency import assert_unchanged, CHANGED_MESSAGE
 from app.scope import apply_list_scope, assert_row_visible, filter_rows, person_ids_for, stamp_create, viewer_scope
 import logging
 
@@ -33,6 +34,36 @@ class TimesheetEntryCreate(BaseModel):
     overtime_periods: Optional[List[Dict[str, Any]]] = []
     callout_overtime_hours: float = 0
     callout_count: int = 0
+
+# Columns the server stamps on every write — never part of the "is this the
+# same base?" comparison for create-if-absent.
+_GENERATED_COLUMNS = frozenset({"id", "created_at", "updated_at"})
+
+
+def _comparable_base(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The request-meaningful content of a timesheet row: everything except the
+    server-stamped columns, with the JSON-encoded `overtime_periods` decoded so
+    a stored row and a fresh payload compare as values, not strings."""
+    base = {k: v for k, v in row.items() if k not in _GENERATED_COLUMNS}
+    if isinstance(base.get("overtime_periods"), str):
+        try:
+            base["overtime_periods"] = decode_json_fields({"overtime_periods": base["overtime_periods"]}, ['overtime_periods'])["overtime_periods"]
+        except Exception:
+            pass
+    return base
+
+
+def _same_base(existing_row: Dict[str, Any], new_payload: Dict[str, Any]) -> bool:
+    """True when the new payload carries exactly the base already saved for this
+    employee/day — an identical repeat (e.g. a client retry after a lost
+    response), safe to replay without writing. Any difference means someone
+    saved a different base first, which must conflict, never silently
+    overwrite (N04)."""
+    comparable = _comparable_base(new_payload)
+    current = _comparable_base(existing_row)
+    return all(k in current and current[k] == v for k, v in comparable.items()) and \
+        all(k in comparable and comparable[k] == v for k, v in current.items())
+
 
 class TimesheetEntryUpdate(BaseModel):
     start_time: Optional[str] = None
@@ -114,11 +145,28 @@ async def create_timesheet_entry(entry: TimesheetEntryCreate, current_user: dict
         existing_row = one_row(existing)
 
         if existing_row:
-            # Update existing
-            entry_id = existing_row["id"]
-            response = supabase.table("timesheets").update(data_to_insert).eq("id", entry_id).execute()
-            action = "updated"
-            logger.info(f"Updated existing timesheet entry ID: {entry_id}")
+            # Create-if-absent (N04): the row for this employee/day already
+            # exists. An identical repeat replays the saved row with no write,
+            # so a client retry after a lost response can never duplicate or
+            # silently overwrite; a different base on the same row is a 409
+            # carrying the current row for reconciliation.
+            if _same_base(existing_row, data_to_insert):
+                logger.info(
+                    f"Duplicate POST for employee {entry.employee_id} on "
+                    f"{data_to_insert['date']}: replaying row {existing_row['id']} without writing"
+                )
+                return {"action": "duplicate", "data": decode_json_fields(existing_row, ['overtime_periods'])}
+            logger.warning(
+                f"Conflicting POST for employee {entry.employee_id} on "
+                f"{data_to_insert['date']}: row {existing_row['id']} already holds a different base"
+            )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "A timesheet entry for this employee and day already exists with different values. Reload it to see the saved values, then save again if yours should win.",
+                    "current": decode_json_fields(existing_row, ['overtime_periods']),
+                },
+            )
         else:
             # Create new
             response = supabase.table("timesheets").insert(data_to_insert).execute()
@@ -163,8 +211,9 @@ async def update_timesheet_entry(entry_id: int, updated: TimesheetEntryUpdate, c
         # exclude_unset, not a None-filter: an explicitly-sent null must clear the
         # field, not be silently dropped. See work_orders (backend edec24a).
         data_to_update = updated.model_dump(exclude_unset=True)
-        assert_unchanged(existing, data_to_update.pop('expected_updated_at', None))
-        
+        expected = data_to_update.pop('expected_updated_at', None)
+        assert_unchanged(existing, expected)
+
         # Handle JSON fields — only if the caller actually sent this field, matching
         # exclude_unset above (encode_json_fields would otherwise add it fresh).
         if 'overtime_periods' in data_to_update:
@@ -172,13 +221,24 @@ async def update_timesheet_entry(entry_id: int, updated: TimesheetEntryUpdate, c
 
         data_to_update["updated_at"] = datetime.utcnow().isoformat()
 
-        response = supabase.table("timesheets").update(data_to_update).eq("id", entry_id).execute()
+        # Atomic version-qualified write (N04): the version the caller opened
+        # rides in the write filter, so a change landing between our read and
+        # this write matches zero rows instead of silently overwriting.
+        write_query = supabase.table("timesheets").update(data_to_update).eq("id", entry_id)
+        if expected not in (None, "") and existing.get("updated_at") not in (None, ""):
+            write_query = write_query.eq("updated_at", existing["updated_at"])
+        response = write_query.execute()
         updated_row = one_row(response)
 
         if updated_row:
             return decode_json_fields(updated_row, ['overtime_periods'])
-        else:
-            raise server_error(RuntimeError("Supabase returned no row for the update"), "Updating timesheet entry")
+
+        # Zero rows matched: re-read once to tell a concurrent change (409)
+        # from a concurrent delete (404) instead of guessing.
+        reread = supabase.table("timesheets").select("*").eq("id", entry_id).execute()
+        if not one_row(reread):
+            raise HTTPException(status_code=404, detail="Timesheet entry not found")
+        raise HTTPException(status_code=409, detail=CHANGED_MESSAGE)
             
     except Exception as e:
         logger.error(f"Error updating timesheet entry: {str(e)}")

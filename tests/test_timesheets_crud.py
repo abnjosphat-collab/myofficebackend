@@ -9,12 +9,16 @@
 # test_update_timesheet_entry_can_explicitly_clear_a_field below, a regression
 # guard rather than a fix.
 #
-# create_timesheet_entry has real upsert-by-(employee_id, date) business logic
-# (update the existing row for that employee/day instead of duplicating it) that
-# had zero coverage — that's the main behavior under test here.
+# create_timesheet_entry is create-if-absent by (employee_id, date): an
+# identical repeat replays the saved row (no write, action 'duplicate'), and a
+# different base on the same day is a 409 carrying the current row — never a
+# silent overwrite (N04). That is the main behavior under test here.
+
+import json
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 
 import app.routers.timesheets as ts_mod
 from app.routers.timesheets import (
@@ -141,20 +145,40 @@ async def test_create_timesheet_entry_inserts_new_when_none_exists(patch_supabas
     assert inserts[0]["payload"]["date"] == "2024-06-10"
 
 
-async def test_create_timesheet_entry_updates_existing_entry_for_same_employee_and_day(patch_supabase):
-    # Real business rule: posting a second entry for the same employee/date should
-    # update the existing row, not create a duplicate.
+async def test_create_timesheet_entry_replays_identical_base_without_writing(patch_supabase):
+    # N04: an identical repeat (e.g. a client retry after a lost response) must
+    # replay the saved row, never duplicate or rewrite it.
+    existing = {
+        "id": 9, "employee_id": 7, "date": "2024-06-10",
+        "start_time": None, "end_time": None, "regular_hours": 8.0,
+        "overtime_hours": 0.0, "holiday_overtime_hours": 0.0,
+        "nightshift_hours": 0.0, "standby_allowance": False,
+        "nightshift_allowance": False, "total_hours": 8.0, "status": "work",
+        "notes": None, "overtime_periods": [], "callout_overtime_hours": 0.0,
+        "callout_count": 0,
+    }
+    state = patch_supabase({"timesheets": {"select_return": [existing]}})
+    result = await create_timesheet_entry(_entry_payload(), current_user={"user_id": "u1"})
+    assert result["action"] == "duplicate"
+    assert result["data"]["id"] == 9
+    assert [c for c in state["calls"] if c["op"] == "update"] == []
+    assert [c for c in state["calls"] if c["op"] == "insert"] == []
+
+
+async def test_create_timesheet_entry_conflicts_when_base_differs(patch_supabase):
+    # N04: a different base on the same employee/day is a 409 carrying the
+    # current row for reconciliation — never a silent overwrite.
     state = patch_supabase({
         "timesheets": {
-            "select_return": [{"id": 9, "employee_id": 7, "date": "2024-06-10"}],
-            "update_return": [{"id": 9, "employee_id": 7, "date": "2024-06-10", "regular_hours": 8, "overtime_periods": "[]"}],
+            "select_return": [{"id": 9, "employee_id": 7, "date": "2024-06-10", "regular_hours": 10}],
         },
     })
     result = await create_timesheet_entry(_entry_payload(), current_user={"user_id": "u1"})
-    assert result["action"] == "updated"
-    assert result["data"]["id"] == 9
-    update_calls = [c for c in state["calls"] if c["op"] == "update"]
-    assert len(update_calls) == 1
+    assert isinstance(result, JSONResponse)
+    assert result.status_code == 409
+    body = json.loads(result.body)
+    assert body["current"]["id"] == 9
+    assert [c for c in state["calls"] if c["op"] == "update"] == []
     assert [c for c in state["calls"] if c["op"] == "insert"] == []
 
 

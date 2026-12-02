@@ -174,8 +174,11 @@ async def create_leave(leave: LeaveCreate, current_user: dict = Depends(get_curr
 # ---------- GET all leaves ----------
 @router.get("", response_model=List[LeaveResponse])
 @router.get("/", response_model=List[LeaveResponse])
-async def get_leaves(status: Optional[str] = None, leave_type: Optional[str] = None, overtime_id: Optional[int] = None, employee_id: Optional[str] = None, current_user: dict = Depends(get_current_user)):
-    """Leaves, newest application first. `employee_id` narrows to one person (their record in Personnel)."""
+async def get_leaves(status: Optional[str] = None, leave_type: Optional[str] = None, overtime_id: Optional[int] = None, employee_id: Optional[str] = None, start_date: Optional[date] = None, end_date: Optional[date] = None, current_user: dict = Depends(get_current_user)):
+    """Leaves, newest application first. `employee_id` narrows to one person (their record in Personnel).
+    `start_date`/`end_date` bound an overlap window: a leave is returned when its
+    range touches the window (`start_date <= end` and `end_date >= start`), so a
+    period view (N07) only reads the rows it can display."""
     person_ids = person_ids_for(supabase, current_user)
     try:
         def _query():
@@ -188,6 +191,10 @@ async def get_leaves(status: Optional[str] = None, leave_type: Optional[str] = N
                 query = query.eq("overtime_id", overtime_id)
             if employee_id:
                 query = query.eq("employee_id", employee_id)
+            if start_date:
+                query = query.gte("end_date", start_date.isoformat())
+            if end_date:
+                query = query.lte("start_date", end_date.isoformat())
             query = apply_list_scope(query, current_user, "leaves", supabase, person_ids)
             # Stable ordering prevents records with the same application date
             # from drifting between pages while the register is read.

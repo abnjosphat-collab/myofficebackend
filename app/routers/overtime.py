@@ -9,7 +9,7 @@ from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_con
 from app.audit import decision_stamp, has_columns
 from app.leave_conflicts import conflict_message as leave_conflict_message, overlapping_leave
 from app.concurrency import assert_unchanged, touch
-from app.db_helpers import get_or_404
+from app.db_helpers import apply_date_range, get_or_404
 from app.scope import apply_list_scope, assert_row_visible, person_ids_for, row_visible, stamp_create, viewer_scope
 from app.serialization import encode_json_fields, decode_json_fields
 from app.errors import server_error
@@ -178,8 +178,10 @@ class OvertimeUpdate(BaseModel):
 # GET all overtime
 @router.get("")
 @router.get("/")
-async def get_overtime(status: Optional[str] = None, overtime_type: Optional[str] = None, employee_id: Optional[str] = None, current_user: dict = Depends(get_current_user)):
-    """Overtime records, newest first. `employee_id` narrows to one person (their record in Personnel)."""
+async def get_overtime(status: Optional[str] = None, overtime_type: Optional[str] = None, employee_id: Optional[str] = None, start_date: Optional[date] = None, end_date: Optional[date] = None, current_user: dict = Depends(get_current_user)):
+    """Overtime records, newest first. `employee_id` narrows to one person (their record in Personnel).
+    `start_date`/`end_date` bound the worked-on date, so a period view (N07) only
+    reads the rows it can display. Existing filters and ordering are unchanged."""
     person_ids = person_ids_for(supabase, current_user)
     try:
         logger.info("Fetching overtime data...")
@@ -192,6 +194,11 @@ async def get_overtime(status: Optional[str] = None, overtime_type: Optional[str
                 q = q.eq("overtime_type", overtime_type)
             if employee_id:
                 q = q.eq("employee_id", employee_id)
+            q = apply_date_range(
+                q, "date",
+                start_date.isoformat() if start_date else None,
+                end_date.isoformat() if end_date else None,
+            )
             q = apply_list_scope(q, current_user, "overtime", supabase, person_ids)
             return q.order("created_at", desc=True)
 
