@@ -595,15 +595,31 @@ def test_phone_caps_are_enforced_never_truncated():
     assert _employee(phone="+123456789012345").phone == "+123456789012345"
 
 
-async def test_create_with_blank_employee_id_skips_the_clash_check(patch_supabase):
+async def test_create_with_blank_employee_id_stores_null(patch_supabase):
     calls = patch_supabase([
-        [{"id": 10, "employee_id": "", "date_of_engagement": "2020-01-01"}],
+        [{"id": 10, "employee_id": None, "date_of_engagement": "2020-01-01"}],
     ])
     result = await create_employee(_employee(employee_id=""), current_user={"user_id": "u1"})
     assert result["id"] == 10
+    assert result["employee_id"] == ""
     # No clash-check select fired: straight to insert.
     assert [c["op"] for c in calls] == ["insert"]
-    assert calls[0]["payload"]["employee_id"] == ""
+    assert calls[0]["payload"]["employee_id"] is None
+
+
+@pytest.mark.parametrize("stored_id", [None, ""])
+async def test_update_without_a_mine_number_preserves_storage_value(patch_supabase, stored_id):
+    existing = {"id": 5, "employee_id": stored_id, "first_name": "John", "last_name": "Doe",
+                "designation": "Technician", "department": None, "section": None}
+    calls = patch_supabase([[existing], [{**existing, "designation": "Fitter"}]])
+
+    result = await update_employee(5, _employee(employee_id="", designation="Fitter"),
+                                   current_user={"user_id": "u1"})
+
+    assert result["employee_id"] == ""
+    assert result["designation"] == "Fitter"
+    assert [c["op"] for c in calls] == ["select", "update"]
+    assert "employee_id" not in calls[1]["payload"]
 
 
 async def test_update_clearing_an_issued_id_is_422(patch_supabase):
