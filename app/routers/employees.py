@@ -126,8 +126,9 @@ class Employee(BaseModel):
     Employee record. `employee_id` (mine number) is the user-visible identifier
     (e.g. "C1165", "PM365"), is freely editable, and is optional: a new hire
     has none until it is issued (usually the start of the following month).
-    Blank collapses to '' (never NULL) so there is no NOT NULL risk, and a
-    blank id never clashes. Clearing an issued employee_id is rejected (422):
+    An omitted mine number is represented as '' in the API and stored as NULL
+    for new employees, so unissued numbers do not collide. Clearing an issued
+    employee_id is rejected (422):
     overtime, leave and PPE history is linked by that id text.
     The immutable database primary key is the integer `id` returned
     in API responses — the frontend uses that for all update/delete calls.
@@ -185,7 +186,7 @@ class Employee(BaseModel):
 
     @validator('employee_id')
     def clean_employee_id(cls, v) -> str:
-        # Optional: blank collapses to '' (never NULL). A given number keeps
+        # Optional: blank collapses to '' at the API boundary. A given number keeps
         # the compact-text rule — it must contain at least one letter or
         # digit, so dot-only placeholders (".............") typed on the
         # register are rejected, not stored.
@@ -332,6 +333,13 @@ def _prepare_employee_write(data: dict, existing: Optional[dict] = None) -> dict
     briefly stale after the column was added.
     """
     out = _dates_to_db(data)
+    if out.get('employee_id') == '':
+        if existing is None:
+            # PostgreSQL permits multiple NULLs under the mine-number unique indexes.
+            out['employee_id'] = None
+        else:
+            # Leave historical blank strings and NULLs alone during unrelated edits.
+            out.pop('employee_id')
     new_archived = bool(out.get('archived', False))
     old_archived = bool((existing or {}).get('archived', False))
     if new_archived == old_archived or (not new_archived and not old_archived):
@@ -340,8 +348,10 @@ def _prepare_employee_write(data: dict, existing: Optional[dict] = None) -> dict
 
 
 def _dates_from_db(data: dict) -> dict:
-    """Convert ISO date strings → date objects; normalise arrays."""
+    """Convert date strings, normalize arrays, and keep blank mine numbers as text in the API."""
     out = data.copy()
+    if 'employee_id' in out and out['employee_id'] is None:
+        out['employee_id'] = ''
     for field in ('date_of_engagement', 'ppe_issue_date'):
         if out.get(field) and isinstance(out[field], str):
             try:
