@@ -5,7 +5,8 @@ kept in folders (the Asset Management System structure and any folder a person m
 previewed, opened and printed in the page without downloading first.
 
 Code: `app/routers/documents.py` (files), `app/routers/document_folders.py` (folders), `app/documents_support.py`
-(shared database helpers), `app/document_rules.py` (pure rules), `app/document_structure.py` (the AMS tree).
+(shared database helpers), `app/document_rules.py` (pure rules), `app/document_structure.py` (the AMS tree),
+`app/office_convert.py` (Office → PDF rendition via headless LibreOffice, honest states).
 Page: `frontend/app/documents/`.
 
 ## The model
@@ -43,12 +44,14 @@ Legacy columns (`category_id`, `category_name`, `folder_id`) are kept for rollba
 | | |
 |---|---|
 | `GET /overview` | Folders with file counts, library counts, filter options, `ams_missing`, `unindexed`. |
-| `GET /search` | The one query behind every view: `q`, `folder_id`, `recursive`, `unfiled`, `trashed`, `types`, `exts`, `starred`, `added_from/to`, `min_size/max_size`, `tags`, `uploader`, `names_only`, `sort`, `dir`, `limit` (<= 500). Returns `{items, total, truncated, terms}`; an item found only by the words inside the file has `found_inside`. |
-| `POST /upload` | multipart: `file`, `name`, `description`, `folder_id`, `tags`. Up to 100 MB. 409 for an identical file in the folder. Returns `also_in` when the same file is stored elsewhere. |
+| `GET /search` | The one query behind every view: `q`, `folder_id`, `recursive`, `unfiled`, `trashed`, `types`, `exts`, `starred`, `added_from/to`, `min_size/max_size`, `tags`, `uploader`, `names_only`, `sort`, `dir`, `limit` (<= 500), `offset` (>= 0, cut in the database before the limit over the total sort order). Returns `{items, total, limit, offset, truncated, has_more, terms}`; an item found only by the words inside the file has `found_inside`. Relevance is re-sorted per page only, so relevance + offset is best-effort until the ranking moves into SQL. |
+| `POST /upload` | multipart: `file`, `name`, `description`, `folder_id`, `tags`; optional `Idempotency-Key` header. Up to 100 MB. 409 for an identical file in the folder. Returns `also_in` when the same file is stored elsewhere, plus `duplicate` (false on a fresh save). A retry that replays the same bytes with the key gets the saved receipt back with `duplicate: true` instead of a 409 — no second row, no second blob, including when two uploads raced and the database kept the first. |
 | `PUT /{id}` | rename, comment, star, tags, move (`folder_id`; null = Unfiled). |
 | `POST /bulk` | `star unstar move tag_add tag_remove trash restore purge` on up to 200 files; reports `{done, failed[{id,name,error}]}`. |
 | `DELETE /{id}` | to the trash (manager); `?permanent=true` from the trash. |
 | `GET /{id}/activity` | history of one file. |
+| `GET /{id}/content` | `?version` (a document version id, default current; only the current version is kept on the document row, so anything else is 404), `?disposition=inline\|attachment` (default `inline`). The storage path is resolved server-side from the version row, never from a client-supplied path. Requires sign-in; a file outside a section-limited viewer's folders is refused with 403. Answers 302 to a short-lived (1 hour) signed URL: `inline` shows the file in the page, `attachment` downloads it under its stored name. `file_url`/`print_copy_url` and uploads are unchanged (transition period). |
+| `POST /{id}/rendition` | `?version` (default current; anything else is 404, as for content). Same sign-in and viewer-scope gates as content. Renders a print-ready PDF from the stored office file into `print-copies/renditions/{id}/{sha256}.pdf` and answers the record `{document_id, version, source_checksum, renderer, state, rendition_url?, rendition_size?, persisted, migration_note?}`. `state` is `ready \| unsupported \| password_required \| failed` — never a fake conversion; a repeat request for the same checksum answers from the stored bytes (no duplicate bytes, no second conversion). Input capped at 100 MB, converter at 120 s; a PDF source is refused with 422 (it already prints as-is). Rendition metadata is stamped on the document row only when the additive columns exist; until `supabase_migration_document_renditions_2026-11-24.sql` (draft, not applied) lands, the record travels in the response with a `migration_note`. |
 | `POST /reindex` | manager: read the words of files uploaded before text search (a few per call). |
 | `POST/PUT/DELETE /folders...` | create, rename, move (no loops, depth <= 8), delete (empty only, manager). |
 | `POST /folders/seed-ams` | manager: create the AMS structure. Idempotent. |
@@ -69,7 +72,10 @@ second time. To change the structure, edit the list; new entries are created the
 Done in the browser (`frontend/app/documents/viewer/`). The storage server answers cross-origin reads
 (`Access-Control-Allow-Origin: *`), so files are read into the page when needed. Images, audio, video and PDF use the browser;
 Word (`.docx`, `docx-preview`) and spreadsheets (`xlsx`) are drawn in the page; older `.doc/.ppt/...` offer Microsoft's online
-viewer only when asked (it receives the file's web address). Printing goes through a hidden frame. The Content-Security-Policy
+viewer only when asked (it receives the file's web address). Printing goes through a hidden frame. DOCX/XLSX/PPTX print
+from validated renditions (`POST /{id}/rendition`, states `ready | unsupported | password_required | failed`): the
+in-page drawing is preview-only and never the print source, and anything the converter cannot faithfully render gets an
+honest state plus the supplied-PDF print-copy fallback — never a silent crop or a public third-party viewer URL. The Content-Security-Policy
 (report-only) in `next.config.ts` allows the storage host for frames and media for this reason.
 
 ## Limits worth knowing

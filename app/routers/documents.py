@@ -31,10 +31,12 @@ from app.document_rules import (
     ext_of, extract_text, file_type_of, folder_path, normalise_tags, search_terms, sort_spec, unique_display_name,
 )
 from app.document_structure import plan_seed, summarise
+from app.audit import has_columns
 from app.documents_support import (
     LIST_COLUMNS, apply_filters, found_inside, get_folder, is_uuid, load_folders, log_activity, relevance, require_upgrade, shown,
 )
 from app.errors import server_error
+from app.office_convert import RENDITIONABLE_EXTS, convert_office_to_pdf, renderer_fingerprint
 from app.scope import assert_row_visible, row_visible, scope_subtree_ids, viewer_scope, scope_value
 from app.supabase_client import supabase
 from app.uploads import read_and_validate_upload
@@ -576,6 +578,165 @@ async def remove_print_copy(doc_id: str, current_user: dict = Depends(get_curren
     _drop_stored(doc.get("print_copy_path"))
     log_activity(supabase, current_user, "update", doc_id, name=doc["name"], print_copy="removed")
     return shown({**doc, **changes})
+
+
+# ── Rendition: a print-ready PDF rendered from the stored office file ──────────────────
+
+# Renditions live beside the print copies, one deterministic path per source
+# version: print-copies/renditions/{doc_id}/{source-sha256}.pdf. Nothing here
+# invents a versions table (none exists): version pinning stays omit-or-doc-id,
+# exactly like the content endpoint.
+RENDITION_DIR = "print-copies/renditions"
+RENDITION_COLUMNS = ("rendition_state", "rendition_path", "rendition_checksum",
+                     "rendition_renderer", "rendition_updated_at")
+RENDITION_MIGRATION = "supabase_migration_document_renditions_2026-11-24.sql"
+
+_STATE_DETAIL = {
+    "unsupported": "This file cannot be rendered to PDF here. Print the supplied print copy, if one was added.",
+    "password_required": "This file needs a password to open. The server never asks for or stores passwords.",
+    "failed": "The converter could not render this file. Try again, or print the supplied print copy, if any.",
+}
+
+
+def _rendition_path(doc_id: str, digest: str) -> str:
+    return f"{RENDITION_DIR}/{doc_id}/{digest}.pdf"
+
+
+def _try_cached_rendition(path: str) -> Optional[bytes]:
+    """The bytes already stored at the deterministic path, or None. A miss is
+    normal (first request for this version); only a real PDF counts as a hit."""
+    try:
+        data = supabase.storage.from_(BUCKET).download(path)
+    except Exception:
+        return None
+    return bytes(data) if data else None
+
+
+def _rendition_record(doc: Dict[str, Any], digest: Optional[str], renderer: str, state: str,
+                      url: Optional[str] = None, size: Optional[int] = None,
+                      persisted: bool = False, cached: bool = False) -> Dict[str, Any]:
+    """The rendition as the browser gets it: the state, what it was rendered
+    from and with, and where the PDF is — the storage path itself stays on the
+    server, as with print copies."""
+    record: Dict[str, Any] = {
+        "document_id": doc["id"], "version": doc["id"], "source_checksum": digest,
+        "renderer": renderer, "state": state, "persisted": persisted,
+    }
+    if cached:
+        record["cached"] = True
+    if url is not None:
+        record["rendition_url"] = url
+    if size is not None:
+        record["rendition_size"] = size
+    if state != "ready":
+        record["detail"] = _STATE_DETAIL[state]
+        if doc.get("print_copy_url"):
+            record["print_copy_url"] = doc["print_copy_url"]  # the supplied-PDF fallback
+    if not persisted:
+        record["migration_note"] = (
+            f"Rendition metadata is not stored on the document row yet — run {RENDITION_MIGRATION} (draft, not applied).")
+    return record
+
+
+def _persist_rendition(doc_id: str, digest: str, renderer: str, state: str, path: Optional[str]) -> bool:
+    """Stamp the rendition on the document row — but ONLY when those additive
+    columns already exist. Until the draft migration lands this answers False
+    and the record travels in the response instead; nothing here creates a
+    versions table or any other schema of its own."""
+    if not has_columns(supabase, "documents", list(RENDITION_COLUMNS)):
+        return False
+    changes = {"rendition_state": state, "rendition_path": path, "rendition_checksum": digest,
+               "rendition_renderer": renderer, "rendition_updated_at": _now()}
+    supabase.table("documents").update(changes).eq("id", doc_id).execute()
+    return True
+
+
+@router.post("/{doc_id}/rendition")
+async def request_rendition(
+    doc_id: str,
+    version: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """Render a print-ready PDF from the stored office file (honest states, never a fake conversion).
+
+    The same gates as the content endpoint: sign-in, a file outside a
+    section-limited viewer's folders is refused with 403, and only the current
+    version is kept on the document row, so anything else is an unknown version
+    (404). The storage path is always resolved server-side; the browser names
+    only the file and optionally its version.
+
+    A repeat request for the same source checksum answers from the stored
+    bytes (same path, no duplicate bytes, no second conversion). Input is
+    capped at the existing 100 MB ceiling and the converter at 120 s; what the
+    converter cannot faithfully render comes back as an explicit state with the
+    supplied-PDF print copy as fallback — never a silent crop or a public
+    third-party viewer URL for private files.
+    """
+    require_upgrade(supabase)
+    try:
+        doc = _get_doc(doc_id)
+        if viewer_scope(current_user) is not None and not row_visible(current_user, "documents", doc, supabase):
+            raise HTTPException(status_code=403, detail="You do not have access to this file.")
+        if version is not None and version != doc["id"]:
+            raise HTTPException(status_code=404, detail="Unknown document version.")
+        ext = (doc.get("ext") or "").lower()
+        if ext == "pdf":
+            raise HTTPException(status_code=422, detail="This file is already a PDF: it prints exactly as it is.")
+        renderer = await run_in_threadpool(renderer_fingerprint)
+        digest: Optional[str] = doc.get("content_hash") or None
+        if ext not in RENDITIONABLE_EXTS:
+            return _rendition_record(doc, digest, renderer, "unsupported")
+        if int(doc.get("file_size") or 0) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=400, detail="File too large — maximum 100 MB")
+        if digest:
+            path = _rendition_path(doc_id, digest)
+            cached = await run_in_threadpool(_try_cached_rendition, path)
+            if cached is not None and cached.startswith(b"%PDF"):
+                url = supabase.storage.from_(BUCKET).get_public_url(path)
+                try:
+                    persisted = _persist_rendition(doc_id, digest, renderer, "ready", path)
+                except Exception as exc:
+                    logger.error("Could not store rendition metadata for %s: %s", doc_id, exc)
+                    persisted = False
+                return _rendition_record(doc, digest, renderer, "ready", url=url,
+                                         size=len(cached), persisted=persisted, cached=True)
+        source_path = doc.get("storage_path")
+        if not source_path:
+            raise HTTPException(status_code=404, detail="No stored file for this document.")
+        try:
+            data = await run_in_threadpool(lambda: supabase.storage.from_(BUCKET).download(source_path))
+        except Exception as e:
+            raise server_error(e, "Reading the stored file")
+        data = bytes(data or b"")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=400, detail="File too large — maximum 100 MB")
+        digest = content_hash(data)
+        path = _rendition_path(doc_id, digest)
+        cached = await run_in_threadpool(_try_cached_rendition, path)
+        if cached is not None and cached.startswith(b"%PDF"):
+            url = supabase.storage.from_(BUCKET).get_public_url(path)
+            persisted = _persist_rendition(doc_id, digest, renderer, "ready", path)
+            return _rendition_record(doc, digest, renderer, "ready", url=url,
+                                     size=len(cached), persisted=persisted, cached=True)
+        ok, pdf, state = await run_in_threadpool(convert_office_to_pdf, data, ext)
+        if not ok or not pdf:
+            if state not in ("unsupported", "password_required", "failed"):
+                state = "failed"
+            return _rendition_record(doc, digest, renderer, state)
+        try:
+            await run_in_threadpool(lambda: supabase.storage.from_(BUCKET).upload(path, pdf, {"content-type": "application/pdf"}))
+            url = supabase.storage.from_(BUCKET).get_public_url(path)
+        except Exception as e:
+            raise server_error(e, "Storing the rendition")
+        try:
+            persisted = _persist_rendition(doc_id, digest, renderer, "ready", path)
+        except Exception as exc:
+            logger.error("Could not store rendition metadata for %s: %s", doc_id, exc)
+            persisted = False
+        log_activity(supabase, current_user, "update", doc_id, name=doc["name"], rendition=state)
+        return _rendition_record(doc, digest, renderer, "ready", url=url, size=len(pdf), persisted=persisted)
+    except Exception as e:
+        raise server_error(e, "Preparing the rendition")
 
 
 # ── History ──────────────────────────────────────────────────────────────────────────────────────────────────────────
