@@ -45,11 +45,21 @@ def test_rejected_and_cancelled_requests_do_not_claim_the_time():
 
 
 def test_a_night_shift_runs_past_midnight():
-    assert time_window("2026-03-04", "22:00", "06:00") == (time_window("2026-03-04", "22:00", "23:00")[0], time_window("2026-03-05", "06:00", "07:00")[0])
-    # 22:00-06:00 on the 4th covers 02:00-04:00 on the 5th
-    assert find_conflict([row(1, date="2026-03-04", start="22:00", end="06:00")], "2026-03-05", "02:00", "04:00")["id"] == 1
-    # ...but not 06:00 onwards
-    assert find_conflict([row(1, date="2026-03-04", start="22:00", end="06:00")], "2026-03-05", "06:00", "08:00") is None
+    night = row(1, date="2026-03-04", start="22:00", end="06:00")
+    assert time_window("2026-03-04", "22:00", "06:00")[1] == time_window("2026-03-04", "06:00", "07:00")[0]
+    assert find_conflict([night], "2026-03-04", "02:00", "04:00") == night
+    assert find_conflict([night], "2026-03-04", "06:00", "08:00") is None
+
+
+def test_early_morning_overtime_on_the_following_shift_does_not_conflict():
+    early = row(1, date="2026-11-14", start="05:30", end="07:00")
+    assert find_conflict([early], "2026-11-13", "21:00", "07:00") is None
+    assert find_conflict([{**early, "date": "2026-11-13"}], "2026-11-13", "21:00", "07:00") is not None
+
+
+def test_overtime_that_extends_past_0700_can_conflict_with_the_next_shift():
+    early = row(1, date="2026-11-13", start="05:30", end="08:00")
+    assert find_conflict([early], "2026-11-14", "07:00", "09:00") == early
 
 
 def test_requests_without_times_cannot_be_compared():

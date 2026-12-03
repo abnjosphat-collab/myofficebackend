@@ -8,7 +8,7 @@
 # What counts as the same time: the two windows overlap. Identical windows overlap; so do 17:00-19:00 and 18:00-20:00.
 # Back-to-back windows (17:00-19:00 then 19:00-21:00) do not, and neither do separate shifts on the same day (a call-out
 # after a normal shift), which are real. A window that ends at or before it starts crosses midnight (22:00-06:00), and
-# a night shift on the evening before counts against the early hours of the next date.
+# starts before 07:00 fall on the morning after the recorded shift date.
 # Requests entered as hours only (no start and end times) carry no time window, so they cannot be compared.
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from typing import Iterable, Optional
 INACTIVE_STATUSES = frozenset({"rejected", "cancelled"})
 
 _MINUTES_PER_DAY = 24 * 60
+_SHIFT_START_MINUTES = 7 * 60
 
 
 def _clock_minutes(value: object) -> Optional[int]:
@@ -37,7 +38,7 @@ def _clock_minutes(value: object) -> Optional[int]:
 
 
 def time_window(day: object, start: object, end: object) -> Optional[tuple[int, int]]:
-    """The request's window as (start, end) in minutes on one continuous timeline, or None when it has no usable times."""
+    """Return the time window on the 07:00 shift date, or None when clocks are unavailable."""
     try:
         ordinal = date.fromisoformat(str(day)[:10]).toordinal()
     except ValueError:
@@ -45,10 +46,13 @@ def time_window(day: object, start: object, end: object) -> Optional[tuple[int, 
     begin, finish = _clock_minutes(start), _clock_minutes(end)
     if begin is None or finish is None:
         return None
-    if finish <= begin:  # ends at or before it starts: it runs past midnight
-        finish += _MINUTES_PER_DAY
-    base = ordinal * _MINUTES_PER_DAY
-    return base + begin, base + finish
+    duration = finish - begin
+    if duration <= 0:
+        duration += _MINUTES_PER_DAY
+    start_at = ordinal * _MINUTES_PER_DAY + begin
+    if begin < _SHIFT_START_MINUTES:
+        start_at += _MINUTES_PER_DAY
+    return start_at, start_at + duration
 
 
 def neighbour_dates(day: object) -> list[str]:
