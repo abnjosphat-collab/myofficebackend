@@ -18,7 +18,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from postgrest.types import CountMethod
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -30,11 +31,13 @@ from app.document_rules import (
     ext_of, extract_text, file_type_of, folder_path, normalise_tags, search_terms, sort_spec, unique_display_name,
 )
 from app.document_structure import plan_seed, summarise
+from app.audit import has_columns
 from app.documents_support import (
     LIST_COLUMNS, apply_filters, found_inside, get_folder, is_uuid, load_folders, log_activity, relevance, require_upgrade, shown,
 )
 from app.errors import server_error
-from app.scope import assert_row_visible, scope_subtree_ids, viewer_scope, scope_value
+from app.office_convert import RENDITIONABLE_EXTS, convert_office_to_pdf, renderer_fingerprint
+from app.scope import assert_row_visible, row_visible, scope_subtree_ids, viewer_scope, scope_value
 from app.supabase_client import supabase
 from app.uploads import read_and_validate_upload
 
@@ -146,7 +149,8 @@ async def search_documents(
     added_from: Optional[str] = None, added_to: Optional[str] = None, min_size: Optional[int] = Query(None, ge=0),
     max_size: Optional[int] = Query(None, ge=0), tags: Optional[str] = None, uploader: Optional[str] = None,
     names_only: bool = False, sort: Optional[str] = None, dir: Optional[str] = None,
-    limit: int = Query(300, ge=1, le=MAX_SEARCH_ROWS), current_user: dict = Depends(get_current_user),
+    limit: int = Query(300, ge=1, le=MAX_SEARCH_ROWS), offset: int = Query(0, ge=0),
+    current_user: dict = Depends(get_current_user),
 ):
     require_upgrade(supabase)
     terms = search_terms(q)
@@ -157,7 +161,8 @@ async def search_documents(
         if unfiled:
             # Unfiled files sit outside every subtree: a scoped search of
             # them is honestly empty.
-            return {"items": [], "total": 0, "limit": limit, "truncated": False, "terms": terms}
+            return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                    "truncated": False, "has_more": False, "terms": terms}
         sub_ids = scope_subtree_ids(await run_in_threadpool(lambda: load_folders(supabase)), scope)
     try:
         folder_ids: Optional[List[str]] = None
@@ -185,7 +190,11 @@ async def search_documents(
                 query, terms=terms, folder_ids=folder_ids, unfiled=unfiled, trashed=trashed, types=types, exts=exts,
                 starred=starred, added_from=added_from, added_to=added_to, min_size=min_size, max_size=max_size, tags=tags,
                 uploader=uploader, names_only=names_only)
-            return query.order(column, desc=descending).order("id", desc=True).limit(limit).execute()
+            # The page is cut in the database (offset first, then the limit), over the total (column, id-desc) order,
+            # so paging is stable: page N ends where page N+1 begins, with no gaps or repeats while nothing changes.
+            # A relevance search is still re-sorted per page only (below): a better match sitting past this page's
+            # window is missed until that ranking moves into SQL, so relevance + offset is best-effort.
+            return query.order(column, desc=descending).order("id", desc=True).range(offset, offset + limit - 1).execute()
 
         result = await run_in_threadpool(run)
     except Exception as e:
@@ -194,19 +203,41 @@ async def search_documents(
     rows = response_rows(result)
     if by_relevance and terms:
         rows.sort(key=lambda r: -relevance(r, terms))  # stable: newest first among equals
-    total = result.count if isinstance(result.count, int) else len(rows)
+    total = result.count if isinstance(result.count, int) else offset + len(rows)
     return {
         "items": [{**shown(r), "found_inside": found_inside(r, terms)} for r in rows],
-        "total": total, "limit": limit, "truncated": total > len(rows), "terms": terms,
+        "total": total, "limit": limit, "offset": offset, "truncated": total > len(rows),
+        "has_more": offset + len(rows) < total, "terms": terms,
     }
 
 
 # ── Upload ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+def _duplicate_receipt(doc_id: str, digest: Optional[str],
+                       folders: List[Dict[str, Any]], scope: Any) -> Dict[str, Any]:
+    """The saved receipt for a file that is already in this folder, for a retry that carries an idempotency key.
+
+    A lost response must reconcile to the original row, not to a 409 and never to a second row or blob: the caller
+    replays the same bytes and gets back what the first attempt saved. Matching is content-addressed (identical bytes
+    in the same folder are the same file, whatever name the retry carries); a per-key record that could also refuse
+    "same key, different bytes" waits on a dedicated idempotency store and is deliberately not built here.
+    """
+    existing = _get_doc(doc_id)
+    elsewhere = [r for r in response_rows(supabase.table("documents").select("id,name,folder_path,folder_ref").eq("content_hash", digest).is_("deleted_at", "null").limit(4).execute()) if r["id"] != doc_id]
+    if scope is not None:
+        # "Also in" must not name files outside the viewer's subtree; the
+        # limit(4) above can only under-report, never leak.
+        ids = set(scope_subtree_ids(folders, scope))
+        elsewhere = [r for r in elsewhere if r.get("folder_ref") and str(r["folder_ref"]) in ids]
+    return {**shown(existing), "duplicate": True,
+            "also_in": [{"id": r["id"], "name": r["name"], "folder_path": r["folder_path"]} for r in elsewhere[:3]]}
+
+
 @router.post("/upload")
 async def upload_document(
     file: UploadFile = File(...), name: str = Form(""), description: str = Form(""), folder_id: str = Form(""),
     tags: str = Form(""), current_user: dict = Depends(get_current_user),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     require_upgrade(supabase)
     scope = viewer_scope(current_user)
@@ -230,6 +261,9 @@ async def upload_document(
 
     same = _copy_in(folder_ref, digest)
     if same:
+        if idempotency_key:
+            # A retry replaying the same bytes after a lost response: hand back the saved receipt, not a refusal.
+            return _duplicate_receipt(str(same["id"]), digest, folders, scope)
         raise HTTPException(status_code=409, detail=f"This exact file is already in this folder as “{same['name']}”.")
     display_name = unique_display_name(clean_display_name(name, original_name), _names_in(folder_ref))
     storage_path = f"{folder_ref or 'unfiled'}/{uuid_module.uuid4()}.{ext}"
@@ -261,6 +295,12 @@ async def upload_document(
             supabase.storage.from_(BUCKET).remove([storage_path])
         except Exception as cleanup:
             logger.error("Could not remove the orphaned upload %s: %s", storage_path, cleanup)
+        if idempotency_key and getattr(e, "code", None) == "23505":
+            # Two uploads of the same bytes landed together and the database kept the first: the retry still gets
+            # the winner's receipt, and the loser's blob is already removed above, so no duplicate row or blob.
+            winner = _copy_in(folder_ref, digest)
+            if winner is not None:
+                return _duplicate_receipt(str(winner["id"]), digest, folders, scope)
         raise server_error(e, "Saving the document")
 
     log_activity(supabase, current_user, "upload", saved["id"], name=display_name, folder=row["folder_path"], size=len(content))
@@ -270,7 +310,7 @@ async def upload_document(
         # limit(4) above can only under-report, never leak.
         ids = set(scope_subtree_ids(folders, scope))
         elsewhere = [r for r in elsewhere if r.get("folder_ref") and str(r["folder_ref"]) in ids]
-    return {**shown(saved), "also_in": [{"id": r["id"], "name": r["name"], "folder_path": r["folder_path"]} for r in elsewhere[:3]]}
+    return {**shown(saved), "duplicate": False, "also_in": [{"id": r["id"], "name": r["name"], "folder_path": r["folder_path"]} for r in elsewhere[:3]]}
 
 
 # ── Edit and move ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -540,6 +580,165 @@ async def remove_print_copy(doc_id: str, current_user: dict = Depends(get_curren
     return shown({**doc, **changes})
 
 
+# ── Rendition: a print-ready PDF rendered from the stored office file ──────────────────
+
+# Renditions live beside the print copies, one deterministic path per source
+# version: print-copies/renditions/{doc_id}/{source-sha256}.pdf. Nothing here
+# invents a versions table (none exists): version pinning stays omit-or-doc-id,
+# exactly like the content endpoint.
+RENDITION_DIR = "print-copies/renditions"
+RENDITION_COLUMNS = ("rendition_state", "rendition_path", "rendition_checksum",
+                     "rendition_renderer", "rendition_updated_at")
+RENDITION_MIGRATION = "supabase_migration_document_renditions_2026-11-24.sql"
+
+_STATE_DETAIL = {
+    "unsupported": "This file cannot be rendered to PDF here. Print the supplied print copy, if one was added.",
+    "password_required": "This file needs a password to open. The server never asks for or stores passwords.",
+    "failed": "The converter could not render this file. Try again, or print the supplied print copy, if any.",
+}
+
+
+def _rendition_path(doc_id: str, digest: str) -> str:
+    return f"{RENDITION_DIR}/{doc_id}/{digest}.pdf"
+
+
+def _try_cached_rendition(path: str) -> Optional[bytes]:
+    """The bytes already stored at the deterministic path, or None. A miss is
+    normal (first request for this version); only a real PDF counts as a hit."""
+    try:
+        data = supabase.storage.from_(BUCKET).download(path)
+    except Exception:
+        return None
+    return bytes(data) if data else None
+
+
+def _rendition_record(doc: Dict[str, Any], digest: Optional[str], renderer: str, state: str,
+                      url: Optional[str] = None, size: Optional[int] = None,
+                      persisted: bool = False, cached: bool = False) -> Dict[str, Any]:
+    """The rendition as the browser gets it: the state, what it was rendered
+    from and with, and where the PDF is — the storage path itself stays on the
+    server, as with print copies."""
+    record: Dict[str, Any] = {
+        "document_id": doc["id"], "version": doc["id"], "source_checksum": digest,
+        "renderer": renderer, "state": state, "persisted": persisted,
+    }
+    if cached:
+        record["cached"] = True
+    if url is not None:
+        record["rendition_url"] = url
+    if size is not None:
+        record["rendition_size"] = size
+    if state != "ready":
+        record["detail"] = _STATE_DETAIL[state]
+        if doc.get("print_copy_url"):
+            record["print_copy_url"] = doc["print_copy_url"]  # the supplied-PDF fallback
+    if not persisted:
+        record["migration_note"] = (
+            f"Rendition metadata is not stored on the document row yet — run {RENDITION_MIGRATION} (draft, not applied).")
+    return record
+
+
+def _persist_rendition(doc_id: str, digest: str, renderer: str, state: str, path: Optional[str]) -> bool:
+    """Stamp the rendition on the document row — but ONLY when those additive
+    columns already exist. Until the draft migration lands this answers False
+    and the record travels in the response instead; nothing here creates a
+    versions table or any other schema of its own."""
+    if not has_columns(supabase, "documents", list(RENDITION_COLUMNS)):
+        return False
+    changes = {"rendition_state": state, "rendition_path": path, "rendition_checksum": digest,
+               "rendition_renderer": renderer, "rendition_updated_at": _now()}
+    supabase.table("documents").update(changes).eq("id", doc_id).execute()
+    return True
+
+
+@router.post("/{doc_id}/rendition")
+async def request_rendition(
+    doc_id: str,
+    version: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """Render a print-ready PDF from the stored office file (honest states, never a fake conversion).
+
+    The same gates as the content endpoint: sign-in, a file outside a
+    section-limited viewer's folders is refused with 403, and only the current
+    version is kept on the document row, so anything else is an unknown version
+    (404). The storage path is always resolved server-side; the browser names
+    only the file and optionally its version.
+
+    A repeat request for the same source checksum answers from the stored
+    bytes (same path, no duplicate bytes, no second conversion). Input is
+    capped at the existing 100 MB ceiling and the converter at 120 s; what the
+    converter cannot faithfully render comes back as an explicit state with the
+    supplied-PDF print copy as fallback — never a silent crop or a public
+    third-party viewer URL for private files.
+    """
+    require_upgrade(supabase)
+    try:
+        doc = _get_doc(doc_id)
+        if viewer_scope(current_user) is not None and not row_visible(current_user, "documents", doc, supabase):
+            raise HTTPException(status_code=403, detail="You do not have access to this file.")
+        if version is not None and version != doc["id"]:
+            raise HTTPException(status_code=404, detail="Unknown document version.")
+        ext = (doc.get("ext") or "").lower()
+        if ext == "pdf":
+            raise HTTPException(status_code=422, detail="This file is already a PDF: it prints exactly as it is.")
+        renderer = await run_in_threadpool(renderer_fingerprint)
+        digest: Optional[str] = doc.get("content_hash") or None
+        if ext not in RENDITIONABLE_EXTS:
+            return _rendition_record(doc, digest, renderer, "unsupported")
+        if int(doc.get("file_size") or 0) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=400, detail="File too large — maximum 100 MB")
+        if digest:
+            path = _rendition_path(doc_id, digest)
+            cached = await run_in_threadpool(_try_cached_rendition, path)
+            if cached is not None and cached.startswith(b"%PDF"):
+                url = supabase.storage.from_(BUCKET).get_public_url(path)
+                try:
+                    persisted = _persist_rendition(doc_id, digest, renderer, "ready", path)
+                except Exception as exc:
+                    logger.error("Could not store rendition metadata for %s: %s", doc_id, exc)
+                    persisted = False
+                return _rendition_record(doc, digest, renderer, "ready", url=url,
+                                         size=len(cached), persisted=persisted, cached=True)
+        source_path = doc.get("storage_path")
+        if not source_path:
+            raise HTTPException(status_code=404, detail="No stored file for this document.")
+        try:
+            data = await run_in_threadpool(lambda: supabase.storage.from_(BUCKET).download(source_path))
+        except Exception as e:
+            raise server_error(e, "Reading the stored file")
+        data = bytes(data or b"")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=400, detail="File too large — maximum 100 MB")
+        digest = content_hash(data)
+        path = _rendition_path(doc_id, digest)
+        cached = await run_in_threadpool(_try_cached_rendition, path)
+        if cached is not None and cached.startswith(b"%PDF"):
+            url = supabase.storage.from_(BUCKET).get_public_url(path)
+            persisted = _persist_rendition(doc_id, digest, renderer, "ready", path)
+            return _rendition_record(doc, digest, renderer, "ready", url=url,
+                                     size=len(cached), persisted=persisted, cached=True)
+        ok, pdf, state = await run_in_threadpool(convert_office_to_pdf, data, ext)
+        if not ok or not pdf:
+            if state not in ("unsupported", "password_required", "failed"):
+                state = "failed"
+            return _rendition_record(doc, digest, renderer, state)
+        try:
+            await run_in_threadpool(lambda: supabase.storage.from_(BUCKET).upload(path, pdf, {"content-type": "application/pdf"}))
+            url = supabase.storage.from_(BUCKET).get_public_url(path)
+        except Exception as e:
+            raise server_error(e, "Storing the rendition")
+        try:
+            persisted = _persist_rendition(doc_id, digest, renderer, "ready", path)
+        except Exception as exc:
+            logger.error("Could not store rendition metadata for %s: %s", doc_id, exc)
+            persisted = False
+        log_activity(supabase, current_user, "update", doc_id, name=doc["name"], rendition=state)
+        return _rendition_record(doc, digest, renderer, "ready", url=url, size=len(pdf), persisted=persisted)
+    except Exception as e:
+        raise server_error(e, "Preparing the rendition")
+
+
 # ── History ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 @router.get("/{doc_id}/activity")
@@ -554,6 +753,49 @@ async def document_activity(doc_id: str, current_user: dict = Depends(get_curren
         return rows
     except Exception as e:
         raise server_error(e, "Loading the history")
+
+
+# ── File content: a short-lived signed address, never the stored file itself ───────────────────────────────────────────
+
+@router.get("/{doc_id}/content")
+async def document_content(
+    doc_id: str,
+    version: Optional[str] = None,
+    disposition: str = Query("inline", pattern="^(inline|attachment)$"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Send the browser to a short-lived signed address for the stored file (302).
+
+    The storage path is always resolved server-side from the version row: the browser only names the file and,
+    optionally, the version it wants. Only the current version is kept on the document row, so omit `version` (or
+    repeat the document id) for the file as it is now; anything else is an unknown version (404). `disposition`
+    chooses how the file opens: `inline` shows it in the page, `attachment` downloads it under its stored name.
+    The saved `file_url`/`print_copy_url` fields and uploads are unchanged (transition period).
+    """
+    require_upgrade(supabase)
+    try:
+        doc = _get_doc(doc_id)
+        if viewer_scope(current_user) is not None and not row_visible(current_user, "documents", doc, supabase):
+            raise HTTPException(status_code=403, detail="You do not have access to this file.")
+        if version is not None and version != doc["id"]:
+            raise HTTPException(status_code=404, detail="Unknown document version.")
+        path = doc.get("storage_path")
+        if not path:
+            raise HTTPException(status_code=404, detail="No stored file for this document.")
+        bucket = supabase.storage.from_(BUCKET)
+        try:
+            if disposition == "attachment":
+                signed = bucket.create_signed_url(path, 3600, {"download": doc.get("name") or True})
+            else:
+                signed = bucket.create_signed_url(path, 3600)
+        except Exception as e:
+            raise server_error(e, "Preparing the file")
+        url = (signed or {}).get("signedURL") or (signed or {}).get("signedUrl")
+        if not url:
+            raise server_error(ValueError("storage returned no signed URL"), "Preparing the file")
+        return RedirectResponse(url=url, status_code=302)
+    except Exception as e:
+        raise server_error(e, "Preparing the file")
 
 
 # ── Reading the words out of files that were uploaded before this existed ────────────────────────────────────────────

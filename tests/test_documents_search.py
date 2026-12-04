@@ -215,3 +215,49 @@ def test_a_cut_off_answer_says_so_with_the_real_total(client):
 
 def test_the_terms_it_understood_are_returned_for_highlighting(client):
     assert find(client, q='"hot work" Permit').json()["terms"] == ["hot work", "permit"]
+
+
+# ─── paging with offset ──────────────────────────────────────────────────────────────────────────────────
+
+def test_pages_cover_the_library_without_gaps_or_repeats(client):
+    full = ids(find(client))
+    assert full == [U(14), U(13), U(12), U(11)]
+    first = find(client, limit=2, offset=0).json()
+    second = find(client, limit=2, offset=2).json()
+    assert [r["id"] for r in first["items"]] == full[:2]
+    assert [r["id"] for r in second["items"]] == full[2:]
+    assert first["total"] == second["total"] == 4
+    assert (first["offset"], second["offset"]) == (0, 2)
+    assert first["has_more"] is True and second["has_more"] is False
+    assert first["truncated"] is True and second["truncated"] is True  # neither page holds the whole library
+
+
+def test_paging_is_stable_under_the_total_order(client):
+    assert find(client, limit=2, offset=2).json() == find(client, limit=2, offset=2).json()
+
+
+def test_an_offset_past_the_end_is_empty_but_honest(client):
+    body = find(client, limit=2, offset=10).json()
+    assert body["items"] == [] and body["total"] == 4 and body["offset"] == 10
+    assert body["has_more"] is False and body["truncated"] is True
+
+
+def test_a_negative_offset_is_refused(client):
+    assert client.get("/api/documents/search", params={"offset": -1}).status_code == 422
+
+
+def test_relevance_ranking_is_per_page_best_effort_beyond_the_limit(client, db):
+    # Every file mentions "welding" inside its text, but only the oldest has it in its name. The database page
+    # holds the newest two (the relevance re-sort only orders the page it is given), so page one misses the
+    # best match. This probe pins that best-effort behaviour until the ranking moves into SQL.
+    old = doc(U(21), "Welding register.pdf", created_at="2026-01-01T08:00:00+00:00", content_text="welding")
+    mid = doc(U(22), "Notes.pdf", created_at="2026-05-01T08:00:00+00:00", content_text="welding notes")
+    new = doc(U(23), "Other.pdf", created_at="2026-06-01T08:00:00+00:00", content_text="more welding")
+    db.tables["documents"] = [d for d in db.tables["documents"] if d["id"] not in {U(11), U(12), U(13), U(14), U(15)}]
+    db.tables["documents"] += [old, mid, new]
+    page = find(client, q="welding", limit=2, offset=0).json()
+    assert [r["id"] for r in page["items"]] == [U(23), U(22)]  # the name match sits past this page's window
+    assert page["total"] == 3 and page["has_more"] is True
+    wider = find(client, q="welding", limit=3, offset=0).json()
+    assert [r["id"] for r in wider["items"]][0] == U(21)  # given the whole window, the name match ranks first
+    assert wider["has_more"] is False

@@ -33,8 +33,8 @@ def client(monkeypatch, db):
     return make_client(monkeypatch, db)
 
 
-def upload(client, content=b"hello", filename="Notes.txt", folder_id="", content_type="text/plain", **form):
-    return client.post("/api/documents/upload", files={"file": (filename, content, content_type)}, data={"folder_id": folder_id, **form})
+def upload(client, content=b"hello", filename="Notes.txt", folder_id="", content_type="text/plain", headers=None, **form):
+    return client.post("/api/documents/upload", files={"file": (filename, content, content_type)}, data={"folder_id": folder_id, **form}, headers=headers)
 
 
 def rows(db):
@@ -159,6 +159,59 @@ def test_an_upload_is_written_to_the_history(client, db):
     upload(client, b"x", "a.txt", U(3))
     entry = history(db, "upload")[0]
     assert entry["details"]["by"] == "Edson Mavhondo" and entry["details"]["name"] == "a.txt" and entry["user_id"] == USER_ID
+
+
+def test_a_fresh_upload_receipt_says_it_is_not_a_retry(client):
+    assert upload(client, b"x", "a.txt", U(3)).json()["duplicate"] is False
+
+
+def test_a_retry_without_a_key_is_still_refused_as_a_duplicate(client, db):
+    first = upload(client, b"same bytes", "first.txt", U(3))
+    assert first.status_code == 200
+    r = upload(client, b"same bytes", "renamed.txt", U(3))
+    assert r.status_code == 409 and "already in this folder as “first.txt”" in r.json()["detail"]
+    assert len(rows(db)) == 1 and len(db.files) == 1
+
+
+def test_a_retry_with_a_key_returns_the_saved_receipt_not_a_second_row_or_blob(client, db):
+    first = upload(client, b"same bytes", "first.txt", U(3), headers={"Idempotency-Key": "receipt-1"})
+    assert first.status_code == 200 and first.json()["duplicate"] is False
+    # the response was lost on the way back: the caller replays the same bytes under the same key
+    retry = upload(client, b"same bytes", "renamed.txt", U(3), headers={"Idempotency-Key": "receipt-1"})
+    assert retry.status_code == 200, retry.text
+    body = retry.json()
+    assert body["id"] == first.json()["id"] and body["duplicate"] is True and body["name"] == "first.txt"
+    assert len(rows(db)) == 1 and len(db.files) == 1  # no duplicate record, no duplicate blob
+
+
+def test_a_keyed_race_loser_reconciles_to_the_winner(client, db, monkeypatch):
+    import app.routers.documents as documents_mod
+    upload(client, b"race", "a.txt", U(3))
+    real_copy_in = documents_mod._copy_in
+    seen = {"precheck": False}
+
+    def flaky_copy_in(*a, **k):
+        # the pre-check passed for both uploads, so the unique index decides; the later winner lookup still sees it
+        if not seen["precheck"]:
+            seen["precheck"] = True
+            return None
+        return real_copy_in(*a, **k)
+
+    monkeypatch.setattr(documents_mod, "_copy_in", flaky_copy_in)
+    r = upload(client, b"race", "b.txt", U(3), headers={"Idempotency-Key": "receipt-race"})
+    assert r.status_code == 200, r.text
+    assert r.json()["duplicate"] is True
+    assert len(rows(db)) == 1 and len(db.files) == 1  # the loser's stored copy is cleaned up, not kept
+    assert r.json()["id"] == rows(db)[0]["id"]
+
+
+def test_a_keyless_race_loser_is_still_a_409_without_a_second_row_or_blob(client, db, monkeypatch):
+    import app.routers.documents as documents_mod
+    upload(client, b"race", "a.txt", U(3))
+    monkeypatch.setattr(documents_mod, "_copy_in", lambda *a, **k: None)
+    r = upload(client, b"race", "b.txt", U(3))
+    assert r.status_code == 409 and "already in that folder" in r.json()["detail"]
+    assert len(rows(db)) == 1 and len(db.files) == 1
 
 
 # ─── edit ──────────────────────────────────────────────────────────────────────────────────────────────────────────

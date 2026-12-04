@@ -236,6 +236,18 @@ class Bucket:
     def get_public_url(self, path):
         return f"https://files.test/{path}"
 
+    def create_signed_url(self, path, expires_in, options=None):
+        """Mirror supabase storage create_signed_url(path, seconds, options): records the call and returns a
+        signed-URL-shaped dict, honouring the `download` option the content endpoint passes for attachments."""
+        if "signed" in self.db.fail_storage:
+            raise RuntimeError("storage unavailable")
+        self.db.signed.append({"path": path, "expires_in": expires_in, "options": dict(options or {})})
+        url = f"https://signed.test/{path}?token=test"
+        download = (options or {}).get("download")
+        if download:
+            url += "&download=" + (download if isinstance(download, str) else "file")
+        return {"signedURL": url}
+
     def download(self, path):
         return self.db.files[path]["content"]
 
@@ -252,6 +264,7 @@ class FakeDb:
     def __init__(self, tables: Optional[Dict[str, List[dict]]] = None):
         self.tables: Dict[str, List[dict]] = copy.deepcopy(tables or {})
         self.files: Dict[str, dict] = {}
+        self.signed: List[dict] = []
         self.calls: List[tuple] = []
         self.fail, self.fail_ops, self.fail_storage = False, set(), set()
         self.missing: Dict[str, set] = {}
