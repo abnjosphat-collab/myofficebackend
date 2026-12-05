@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Query, Depends
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, validator
-from typing import List, Optional
+from typing import List, Literal, Optional
 from datetime import date
 from app.supabase_client import supabase
 from app.auth import get_current_user, require_role
@@ -465,31 +465,47 @@ async def bulk_normalize_employees(body: BulkNormalizeRequest, current_user: dic
     return BulkNormalizeResponse(succeeded=succeeded, failed=failed, errors=errors[:25])
 
 
+_LOOKUP_COLUMNS = "id,employee_id,first_name,last_name,designation,department,section,phone,employment_type"
+
+
 @router.get("")
 @router.get("/")
-async def get_employees(department: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
+async def get_employees(
+    department: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+    view: Optional[Literal["lookup"]] = None,
+):
     """Return all employees. Separate departments (Mining) are left out unless
     the request says ?department=Mining — admins and managers only, everyone
     else gets 403. Any other department value filters to it, as before.
     Manual build_key() caching (not @cached): the department slicer is part
-    of the key."""
+    of the key. The optional lookup view returns only the picker and register
+    matching fields, with archived identities preserved for historical records.
+    """
     try:
+        lookup = view == "lookup"
+        columns = _LOOKUP_COLUMNS if lookup else "*"
+        if lookup and await run_in_threadpool(has_columns, supabase, "employees", ("archived",)):
+            columns += ",archived"
         scope = viewer_scope(current_user)
         if scope is not None:
             rows = await run_in_threadpool(lambda: fetch_all_pages(
                 lambda start, end: apply_list_scope(
-                    supabase.table("employees").select("*")
+                    supabase.table("employees").select(columns)
                     .order("employee_id", desc=False).order("id", desc=False),
                     current_user, "employees").range(start, end).execute()
             ))
             return [_dates_from_db(e) for e in rows] if rows else []
         asked = requested_department(current_user, department)
         wanted = asked or (department.strip() if isinstance(department, str) and department.strip() else None)
-        cache_key = build_key("employees", _fn="get_employees", department=asked or wanted or "__default__")
+        cache_key = build_key(
+            "employees", _fn="get_employees", department=asked or wanted or "__default__",
+            view=columns if lookup else None,
+        )
         hit = await cache_get(cache_key)
         if hit is not None:
             return hit
-        query = supabase.table("employees").select("*").order("employee_id", desc=False).order("id", desc=False)
+        query = supabase.table("employees").select(columns).order("employee_id", desc=False).order("id", desc=False)
         if wanted:
             query = query.eq("department", wanted)
         else:
@@ -498,7 +514,7 @@ async def get_employees(department: Optional[str] = Query(None), current_user: d
             lambda start, end: query.range(start, end).execute()
         ))
         result = [_dates_from_db(e) for e in rows] if rows else []
-        await cache_set(cache_key, result, ttl=60, namespace="employees")
+        await cache_set(cache_key, result, ttl=300 if lookup else 60, namespace="employees")
         return result
     except Exception as e:
         raise server_error(e, "Loading employees")

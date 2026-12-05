@@ -2,6 +2,7 @@
 
 from supabase import create_client, Client
 from app.audit import AuditedClient
+from app.egress_metrics import record_postgrest_response
 from typing import Any, Optional, cast
 import os
 import logging
@@ -27,6 +28,9 @@ _real_client: Client = create_client(
     SUPABASE_URL or "https://unconfigured.supabase.invalid",
     SUPABASE_KEY or "unconfigured-service-key",
 )
+
+_real_client.postgrest.session.event_hooks["response"].append(record_postgrest_response)
+
 
 # The shared client every router uses. Writes to the payroll and people tables are recorded in audit_log as they
 # succeed (see app/audit.py); everything else behaves exactly as the real client does.
