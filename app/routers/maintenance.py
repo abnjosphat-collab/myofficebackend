@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime, date
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase, rows, one_row
 from app.auth import get_current_user, get_current_user_optional, require_role, role_at_least
 from app.cache import cached, cache_get, cache_set, build_key, invalidate_namespace
@@ -620,6 +621,7 @@ def _is_mine_row(record: dict, identities: set) -> bool:
 
 # ==================== WORK ORDERS ENDPOINTS ====================
 @router.get("/work-orders", dependencies=[Depends(get_current_user)])
+@shared_cached("work_orders", REGISTER_TTL)
 async def get_work_orders(
     status: Optional[str] = None,
     priority: Optional[str] = None,
@@ -1295,6 +1297,7 @@ async def get_work_orders_by_allocated(allocated_to: str, current_user: dict = D
 
 # ==================== WORK ORDERS STATISTICS ====================
 @router.get("/work-orders/stats/summary")
+@shared_cached("work_orders", REGISTER_TTL)
 @cached("work_orders", ttl=60)
 async def get_work_order_stats(current_user: Optional[dict] = Depends(get_current_user_optional)):
     try:

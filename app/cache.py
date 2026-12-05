@@ -153,6 +153,10 @@ async def cache_get(key: str) -> Optional[Any]:
     """Returns the cached value (JSON-decoded) for `key`, or None on a miss
     or a decode failure. Redis answers first while it is up; when it is in
     cooldown the in-memory fallback answers instead."""
+    from app.shared_cache import origin_read_is_active
+
+    if origin_read_is_active():
+        return None
     if not _redis_up():
         return _memory_hit(key)
     try:
@@ -177,6 +181,10 @@ async def cache_set(key: str, value: Any, ttl: int, namespace: str) -> None:
     namespace's keyset so invalidate_namespace() can find it later. Always
     warms the in-memory fallback too, so a later Redis outage finds entries
     instead of an empty store. Never raises."""
+    from app.shared_cache import origin_read_is_active
+
+    if origin_read_is_active():
+        return
     try:
         payload = json.dumps(value, default=str)
     except Exception:

@@ -3,6 +3,7 @@ from starlette.concurrency import run_in_threadpool
 import httpx
 from pydantic import BaseModel, Field, validator
 from typing import Annotated, Optional, List, Dict, Any, cast
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase, rows
 from app.auth import get_current_user, require_role, require_role_if_status_in
 from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, neighbour_dates
@@ -185,6 +186,7 @@ class OvertimeUpdate(BaseModel):
 # GET all overtime
 @router.get("")
 @router.get("/")
+@shared_cached("overtime", REGISTER_TTL)
 async def get_overtime(
     status: Optional[str] = None, overtime_type: Optional[str] = None,
     employee_id: Optional[str] = None, current_user: dict = Depends(get_current_user),

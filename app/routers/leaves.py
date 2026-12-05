@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Header, Depends
 from pydantic import BaseModel, Field, validator
 from typing import Optional, List, Dict, Any
 from datetime import date, datetime
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.clock import today_harare
 from app.supabase_client import supabase, rows, one_row
 from app.auth import get_current_user, get_current_user_optional, require_role, require_role_if_status_in
@@ -174,6 +175,7 @@ async def create_leave(leave: LeaveCreate, current_user: dict = Depends(get_curr
 # ---------- GET all leaves ----------
 @router.get("", response_model=List[LeaveResponse])
 @router.get("/", response_model=List[LeaveResponse])
+@shared_cached("leaves", REGISTER_TTL)
 async def get_leaves(
     status: Optional[str] = None, leave_type: Optional[str] = None,
     overtime_id: Optional[int] = None, employee_id: Optional[str] = None,

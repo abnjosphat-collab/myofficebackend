@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Query, Depends
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 from datetime import datetime, date
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase, one_row
 from app.auth import get_current_user, get_current_user_optional, require_role
 from app.aggregation import count_by
@@ -54,6 +55,7 @@ class TimesheetEntryUpdate(BaseModel):
 
 # Timesheet Endpoints
 @router.get("")
+@shared_cached("timesheets", REGISTER_TTL)
 async def get_timesheets(
     employee_id: Optional[int] = Query(None),
     start_date: Optional[date] = Query(None),
