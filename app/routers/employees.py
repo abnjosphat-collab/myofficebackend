@@ -4,6 +4,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, validator
 from typing import List, Literal, Optional
 from datetime import date
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase
 from app.auth import get_current_user, require_role
 from app.cache import cached, invalidate_namespace, build_key, cache_get, cache_set
@@ -470,6 +471,7 @@ _LOOKUP_COLUMNS = "id,employee_id,first_name,last_name,designation,department,se
 
 @router.get("")
 @router.get("/")
+@shared_cached("personnel", REGISTER_TTL)
 async def get_employees(
     department: Optional[str] = Query(None),
     current_user: dict = Depends(get_current_user),

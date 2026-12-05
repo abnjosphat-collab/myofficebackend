@@ -2,6 +2,7 @@
 Spares Management Router - PostgreSQL/Supabase Version
 """
 from fastapi import APIRouter, HTTPException, Query, File, UploadFile, Depends, Request
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.rate_limit import limiter
 from pydantic import BaseModel, Field, validator
 from typing import Optional, List, Dict, Any
@@ -437,13 +438,15 @@ async def infer_spare_columns(file: UploadFile = File(...), current_user: dict =
 
 
 # GET all spares
-@router.get("", dependencies=[Depends(get_current_user)])
+@router.get("")
+@shared_cached("spares", REGISTER_TTL)
 async def get_spares(
     search: Optional[str] = Query(None, description="Search in stock code, description, or notes"),
     category: Optional[str] = Query(None, description="Filter by category (checks both category and categories array)"),
     priority: Optional[str] = Query(None, description="Filter by priority"),
     limit: int = Query(100_000, ge=1, le=200_000, description="Max records to return"),
     offset: int = Query(0, ge=0, description="Starting offset"),
+    current_user: dict = Depends(get_current_user),
 ):
     """Get all spares with optional filtering, paginating through Supabase's 1000-row cap."""
     try:

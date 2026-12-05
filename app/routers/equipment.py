@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field, computed_field
 from typing import List, Optional
 from datetime import date
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase
 from app.auth import get_current_user, require_role
 from app.audit import has_columns
@@ -144,6 +145,7 @@ def generate_equipment_id():
 
 @router.get("", dependencies=[Depends(get_current_user)])
 @router.get("/", dependencies=[Depends(get_current_user)])
+@shared_cached("equipment", REGISTER_TTL)
 @cached("equipment", ttl=60)
 async def get_equipment(current_user: dict = Depends(get_current_user)):
     """Retrieve all equipment from the database."""

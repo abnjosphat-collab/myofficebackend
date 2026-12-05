@@ -33,6 +33,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 import logging
 
+from app.shared_cache import REGISTER_TTL, shared_cached
 from app.clock import today_harare, week_start_harare
 from app.crud_router import CrudRouter, serialize_row
 from app.supabase_client import supabase, one_row, rows as db_rows
@@ -146,6 +147,7 @@ def _scoped_page(search, allow, start, end):
     return q.or_(allow).order("issued_at", desc=True).range(start, end).execute()
 
 
+@shared_cached("stock_issues", REGISTER_TTL)
 async def _list_issues(request: Request, current_user: dict = Depends(get_current_user)):
     params = request.query_params
     try:

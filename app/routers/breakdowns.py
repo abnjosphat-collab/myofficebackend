@@ -1,6 +1,7 @@
 # app/routers/breakdowns.py
 from fastapi import APIRouter, HTTPException, Query, Depends
 from starlette.concurrency import run_in_threadpool
+from app.shared_cache import REGISTER_TTL, record_postgrest_write, shared_cached
 from app.auth import get_current_user, get_current_user_optional, require_role
 from pydantic import BaseModel, Field, validator
 from typing import Optional, List
@@ -13,6 +14,7 @@ from app.cache import cached, cache_get, cache_set, build_key, invalidate_namesp
 from app.serialization import encode_json_fields, decode_json_fields
 from app.supabase_client import rows, one_row
 from app.db_helpers import fetch_all_pages
+from app.egress_metrics import record_postgrest_response
 from app.scope import apply_list_scope, assert_row_visible, stamp_create, viewer_scope, scope_value
 from app.errors import server_error
 from app.clock import today_harare, week_start_harare
@@ -39,6 +41,9 @@ SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
 if SUPABASE_URL and SUPABASE_KEY:
     try:
         supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+        supabase.postgrest.session.event_hooks["response"].extend([
+            record_postgrest_response, record_postgrest_write,
+        ])
         logger.info("✅ Supabase client initialized")
     except Exception as e:
         logger.error(f"❌ Error initializing Supabase: {e}")
@@ -293,6 +298,7 @@ async def breakdowns_root():
     }
 
 @router.get("/get-breakdowns", dependencies=[Depends(get_current_user)])
+@shared_cached("breakdowns", REGISTER_TTL)
 async def get_breakdowns(
     status: Optional[str] = Query(None),
     breakdown_type: Optional[str] = Query(None),
@@ -624,6 +630,7 @@ async def delete_breakdown(breakdown_id: str, current_user: dict = Depends(requi
         raise server_error(e, "Deleting breakdown")
 
 @router.get("/dashboard/overview")
+@shared_cached("breakdowns", REGISTER_TTL)
 @cached("breakdowns", ttl=60)
 async def get_dashboard_overview(current_user: Optional[dict] = Depends(get_current_user_optional)):
     """Get dashboard metrics.

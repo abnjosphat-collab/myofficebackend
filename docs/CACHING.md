@@ -57,6 +57,40 @@ Redis clients — no real Redis needed. `tests/conftest.py` resets the
 module-global cache state before every test so entries, a tripped
 breaker, or counters can never leak between tests.
 
+## Shared cache rollout
+
+The optional shared response cache uses the existing Redis connection. Validate the
+Render service and add a dedicated Free Key Value instance in its workspace and
+region. Use the internal URL as `REDIS_URL`, leave external access disabled, and
+select least-recently-used eviction. Once the backend build is verified, set
+`MYOFFICE_SHARED_CACHE=on` and a fresh `MYOFFICE_SHARED_CACHE_EPOCH` for the release.
+The default is off. To roll back, turn the switch off. Rotate the epoch before
+re-enabling, including after any period when writes took place with the switch off.
+
+Eligible reads are Personnel, Equipment, work orders and summary, breakdowns and
+overview, PPE register/requirements/matrix/events, overtime, leave, NEC entries,
+Spares and Stock Issues. The first authorized read fills the requested slice on
+demand. Permissions and filters participate in the key. Stable lookups are reusable
+for 30 minutes and registers for five. An oversized result or a failed read is
+never retained. Eviction or a Free Valkey restart makes the next request a cold
+read. Browser snapshots still follow their own refresh schedule.
+
+Successful PostgREST writes record the data they touched in the request. Before
+the response is returned, tracked families rotate their Redis version. The lease
+and version are checked again before a fill can publish. During a Redis outage the
+API uses its existing paths and recalls pending invalidations in that process
+before it resumes using the cache. A write that cannot reach Redis cannot notify a
+different worker that still can. In that case the TTL bounds the staleness of
+that worker. Mutations, stock controls, payroll/NEC write rules and permission
+checks retain their authoritative paths. Direct database maintenance outside
+MyOffice is covered by expiration, or by rotating the epoch for immediate refresh.
+
+Use `cache.shared` at `GET /api/health` for hits, fills, bypasses, invalidations
+and large-response skips. Compare with the existing `postgrest_egress` log windows,
+including the count of responses whose wire size is unavailable. Use two fixture
+browser sessions, compare database request counts on cold and warm visits, and test
+a scoped change and recovery after an unavailable Redis instance before rollout.
+
 ## Auth cache (separate from the response cache above)
 
 `app/auth.py` caches verified `get_current_user()` results in-process:

@@ -8,6 +8,7 @@ from typing import Optional
 
 from datetime import datetime, date
 
+from app.shared_cache import LOOKUP_TTL, REGISTER_TTL, shared_cached
 from app.clock import today_harare
 
 from app.supabase_client import supabase, rows, one_row
@@ -301,6 +302,7 @@ def _set_one_size(fields: dict, ppe_type: Optional[str]) -> None:
 
 @router.get("")
 
+@shared_cached("ppe", REGISTER_TTL)
 async def get_ppe_records(
 
     status: Optional[str] = None,
@@ -985,6 +987,7 @@ class MatrixEntry(BaseModel):
 
 @router.get("/matrix")
 
+@shared_cached("ppe", LOOKUP_TTL)
 async def get_ppe_matrix(department: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
 
     """Effective matrix for the caller department: defaults, company overrides, then its own rows."""
@@ -1181,6 +1184,7 @@ async def apply_ppe_matrix_all(department: Optional[str] = Query(None), current_
 
 @router.get("/requirements")
 
+@shared_cached("ppe", REGISTER_TTL)
 async def list_ppe_requirements(department: Optional[str] = Query(None),
 
                                 current_user: dict = Depends(get_current_user)):
@@ -1587,6 +1591,7 @@ async def record_ppe_event(entry: PPEEventIn, current_user: dict = Depends(requi
 
 @router.get("/events")
 
+@shared_cached("ppe", REGISTER_TTL)
 async def list_ppe_events(employee_id: Optional[str] = Query(None), ppe_type: Optional[str] = Query(None),
 
                           department: Optional[str] = Query(None),

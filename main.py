@@ -16,6 +16,7 @@ from app.auth import get_current_user, require_role
 from app.module_access import ROUTER_MODULES, require_module_access
 from app.redis_client import ping_redis, close_redis
 from app.cache import cache_stats
+from app import shared_cache
 from app.audit import audit_status
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -70,6 +71,7 @@ app.add_exception_handler(RateLimitExceeded, lambda request, exc: JSONResponse(
     content={"detail": f"Rate limit exceeded: {exc.detail}"},
 ))
 app.add_middleware(SlowAPIMiddleware)
+app.middleware("http")(shared_cache.track_writes)
 
 # CORS middleware — read allowed origins from env var (comma-separated) with sensible defaults.
 #
@@ -175,7 +177,7 @@ async def health_check():
         "timestamp": datetime.utcnow().isoformat(),
         "database": database,
         "redis": "connected" if redis_ok else "unavailable",
-        "cache": cache_stats(),
+        "cache": {**cache_stats(), "shared_enabled": shared_cache.enabled(), "shared": shared_cache.stats()},
         "audit": audit_status()["status"],
     }
 
