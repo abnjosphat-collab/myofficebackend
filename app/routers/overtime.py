@@ -1,8 +1,8 @@
-from fastapi import APIRouter, HTTPException, Header, Depends
+from fastapi import APIRouter, HTTPException, Header, Depends, Query
 from starlette.concurrency import run_in_threadpool
 import httpx
 from pydantic import BaseModel, Field, validator
-from typing import Optional, List, Dict, Any, cast
+from typing import Annotated, Optional, List, Dict, Any, cast
 from app.supabase_client import supabase, rows
 from app.auth import get_current_user, require_role, require_role_if_status_in
 from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, neighbour_dates
@@ -185,9 +185,20 @@ class OvertimeUpdate(BaseModel):
 # GET all overtime
 @router.get("")
 @router.get("/")
-async def get_overtime(status: Optional[str] = None, overtime_type: Optional[str] = None, employee_id: Optional[str] = None, current_user: dict = Depends(get_current_user)):
-    """Overtime records, newest first. `employee_id` narrows to one person (their record in Personnel)."""
-    return await run_in_threadpool(_get_overtime, status, overtime_type, employee_id, current_user)
+async def get_overtime(
+    status: Optional[str] = None, overtime_type: Optional[str] = None,
+    employee_id: Optional[str] = None, current_user: dict = Depends(get_current_user),
+    start_date: Optional[date] = None, end_date: Optional[date] = None,
+    limit: Annotated[Optional[int], Query(ge=1, le=200)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """Overtime within the optional inclusive shift-date range, with optional pagination."""
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(status_code=422, detail="Start date must be on or before end date.")
+    return await run_in_threadpool(
+        _get_overtime, status, overtime_type, employee_id, current_user, start_date, end_date,
+        limit, offset,
+    )
 
 
 # Signature images are detail-only: excluding them in SQL also saves database
@@ -217,7 +228,7 @@ def _overtime_row(row: dict) -> dict:
     return decoded
 
 
-def _get_overtime(status, overtime_type, employee_id, current_user):
+def _get_overtime(status, overtime_type, employee_id, current_user, start_date, end_date, limit, offset):
     """Read scope and all pages in a worker, without large signature images."""
     person_ids = person_ids_for(supabase, current_user)
     try:
@@ -236,6 +247,10 @@ def _get_overtime(status, overtime_type, employee_id, current_user):
                 q = q.eq("overtime_type", overtime_type)
             if employee_id:
                 q = q.eq("employee_id", employee_id)
+            if start_date:
+                q = q.gte("date", start_date.isoformat())
+            if end_date:
+                q = q.lte("date", end_date.isoformat())
             q = apply_list_scope(q, current_user, "overtime", supabase, person_ids, legacy_link_only=not linked)
             return q.order("created_at", desc=True).order("id", desc=True)
 
@@ -258,7 +273,10 @@ def _get_overtime(status, overtime_type, employee_id, current_user):
 
         # supabase-py uses blocking HTTP. A large register spans multiple pages;
         # keep those calls from stalling other requests on the async event loop.
-        data = _fetch_pages()
+        data = (
+            (_build_query().range(offset, offset + limit - 1).execute().data or [])
+            if limit is not None else _fetch_pages()
+        )
 
         # The list is the whole register on a slow link: leave each row's drawn approval signature (a data-URL image) out of it. Nothing on the list reads it back, and the single-record read below keeps the full row.
         logger.info(f"Returning {len(data)} records")
