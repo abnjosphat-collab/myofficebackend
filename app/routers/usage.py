@@ -7,6 +7,7 @@
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
+from postgrest.types import ReturnMethod
 from typing import List, Optional
 from datetime import datetime, timedelta, timezone
 from app.supabase_client import supabase
@@ -62,7 +63,7 @@ async def ingest_events(batch: UsageEventBatch, current_user: Optional[dict] = D
     if not rows:
         return {"inserted": 0}
     try:
-        supabase.table("usage_events").insert(rows).execute()
+        supabase.table("usage_events").insert(rows, returning=ReturnMethod.minimal).execute()
     except Exception as e:
         logger.error(f"Failed inserting usage events: {e}")
         raise server_error(e, "Recording events")

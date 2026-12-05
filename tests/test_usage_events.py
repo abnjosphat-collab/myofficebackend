@@ -13,7 +13,8 @@ class _FakeTable:
         self.state = state
         self._mode = None
 
-    def insert(self, rows):
+    def insert(self, rows, *, returning):
+        self.state["returning"] = returning
         self.state["inserted"] = rows
         self._mode = "insert"
         return self
@@ -66,6 +67,7 @@ async def test_ingest_anonymous_visitor_has_no_user_attribution(patch_supabase):
     batch = _batch(UsageEventIn(type="module_open", ts=1_700_000_000_000, session_id="s-1", href="/employees"))
     result = await ingest_events(batch, current_user=None)
     assert result == {"inserted": 1}
+    assert patch_supabase["returning"] == "minimal"
     row = patch_supabase["inserted"][0]
     assert row["user_id"] is None
     assert row["user_email"] is None
