@@ -4,7 +4,10 @@
 import pytest
 from fastapi import HTTPException
 
-from app.overtime_conflicts import conflict_message, find_conflict, neighbour_dates, time_window
+from datetime import datetime
+
+from app.clock import HARARE
+from app.overtime_conflicts import FUTURE_TIME_MESSAGE, conflict_message, find_conflict, future_time_message, neighbour_dates, time_window
 from app.routers import overtime as overtime_mod
 from app.routers.overtime import OvertimeCreate, OvertimeUpdate, create_overtime, update_overtime, BulkEditUpdate, bulk_edit_overtime
 
@@ -238,4 +241,89 @@ async def test_bulk_new_date_and_times_are_checked_together(fake):
     f = fake([row(211, date="2026-03-04", start="18:00", end="20:00", status="approved")], existing=[mover])
     result = await bulk_edit_overtime(BulkEditUpdate(ids=[5], date="2026-03-04", start_time="19:00", end_time="21:00"), authorization=None, current_user=USER)
     assert result.succeeded == 0 and any("was not moved" in e for e in result.errors)
+    assert [c for c in f.calls if c[0] == "update"] == []
+
+
+# ─── future time not yet reached (site clock frozen at 14:00 Harare, 2026-12-09) ────────────────────────────────────
+
+NOW = datetime(2026, 12, 9, 14, 0, tzinfo=HARARE)
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    monkeypatch.setattr(overtime_mod, "now_harare", lambda: NOW)
+
+
+def test_future_time_rule_pure():
+    assert future_time_message("2026-12-09", "17:00", "19:00", NOW) == FUTURE_TIME_MESSAGE
+    assert future_time_message("2026-12-09", "08:00", "15:00", NOW) == FUTURE_TIME_MESSAGE  # end still ahead
+    assert future_time_message("2026-12-10", "08:00", "10:00", NOW) == FUTURE_TIME_MESSAGE  # tomorrow
+    assert future_time_message("2026-12-10", None, None, NOW) == FUTURE_TIME_MESSAGE  # hours-only future date
+    assert future_time_message("2026-12-09", None, None, NOW) is None  # hours-only today
+    assert future_time_message("2026-12-08", "17:00", "19:00", NOW) is None  # yesterday completed
+    assert future_time_message("2026-12-09", "08:00", "14:00", NOW) is None  # ends exactly now
+    assert future_time_message("2026-12-08", "22:00", "06:00", NOW) is None  # overnight ending this morning
+    assert future_time_message("2026-12-09", "22:00", "06:00", NOW) == FUTURE_TIME_MESSAGE  # overnight tonight
+
+
+async def test_creating_future_overtime_is_refused_422(fake, frozen_now):
+    f = fake([])
+    with pytest.raises(HTTPException) as exc:
+        await create_overtime(_create(date="2026-12-09", start_time="17:00", end_time="19:00"), current_user=USER)
+    assert exc.value.status_code == 422 and "hasn’t been reached yet" in exc.value.detail
+    assert f.inserted() == []
+
+
+async def test_creating_yesterdays_completed_overtime_saves(fake, frozen_now):
+    f = fake([])
+    await create_overtime(_create(date="2026-12-08", start_time="17:00", end_time="19:00"), current_user=USER)
+    assert len(f.inserted()) == 1
+
+
+async def test_creating_future_hours_only_date_is_refused(fake, frozen_now):
+    f = fake([])
+    with pytest.raises(HTTPException) as exc:
+        await create_overtime(_create(date="2026-12-10", start_time=None, end_time=None, hours=3.0), current_user=USER)
+    assert exc.value.status_code == 422
+    assert f.inserted() == []
+
+
+async def test_moving_a_request_to_a_future_time_is_refused(fake, frozen_now):
+    existing = {"id": 5, "employee_id": "PM486", "employee_name": "Reason Muzondo", "date": "2026-12-08", "start_time": "17:00", "end_time": "19:00", "status": "pending"}
+    f = fake([], existing=[existing])
+    with pytest.raises(HTTPException) as exc:
+        await update_overtime(5, OvertimeUpdate(date="2026-12-09", start_time="17:00", end_time="19:00"), authorization=None, current_user=USER)
+    assert exc.value.status_code == 422
+    assert [c for c in f.calls if c[0] == "update"] == []
+
+
+async def test_correcting_a_wrong_date_back_to_a_reached_one_is_allowed(fake, frozen_now):
+    existing = {"id": 5, "employee_id": "PM486", "employee_name": "Reason Muzondo", "date": "2026-12-09", "start_time": "17:00", "end_time": "19:00", "status": "pending"}
+    f = fake([], existing=[existing])
+    await update_overtime(5, OvertimeUpdate(date="2026-12-08"), authorization=None, current_user=USER)
+    assert len([c for c in f.calls if c[0] == "update"]) == 1
+
+
+async def test_an_unrelated_edit_on_a_future_dated_request_is_not_clock_blocked(fake, frozen_now):
+    existing = {"id": 5, "employee_id": "PM486", "employee_name": "Reason Muzondo", "date": "2026-12-09", "start_time": "17:00", "end_time": "19:00", "status": "pending"}
+    f = fake([], existing=[existing])
+    await update_overtime(5, OvertimeUpdate(reason="Reworded"), authorization=None, current_user=USER)
+    assert len([c for c in f.calls if c[0] == "update"]) == 1
+
+
+async def test_bulk_moving_to_a_future_date_skips_the_request(fake, frozen_now):
+    mover = {"id": 5, "employee_id": "PM486", "employee_name": "Reason Muzondo", "date": "2026-12-08", "start_time": "17:00", "end_time": "19:00", "status": "pending"}
+    f = fake([], existing=[mover])
+    result = await bulk_edit_overtime(BulkEditUpdate(ids=[5], date="2026-12-09"), authorization=None, current_user=USER)
+    assert result.succeeded == 0 and result.failed == 1
+    assert any("was not moved" in e and "hasn’t been reached yet" in e for e in result.errors)
+    assert [c for c in f.calls if c[0] == "update"] == []
+
+
+async def test_bulk_new_future_times_skip_the_request(fake, frozen_now):
+    mover = {"id": 5, "employee_id": "PM486", "employee_name": "Reason Muzondo", "date": "2026-12-09", "start_time": "08:00", "end_time": "10:00", "status": "pending"}
+    f = fake([], existing=[mover])
+    result = await bulk_edit_overtime(BulkEditUpdate(ids=[5], start_time="17:00", end_time="19:00"), authorization=None, current_user=USER)
+    assert result.succeeded == 0 and result.failed == 1
+    assert any("was not moved" in e and "hasn’t been reached yet" in e for e in result.errors)
     assert [c for c in f.calls if c[0] == "update"] == []

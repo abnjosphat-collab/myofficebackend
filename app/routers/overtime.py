@@ -6,7 +6,8 @@ from typing import Annotated, Optional, List, Dict, Any, cast
 from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase, rows
 from app.auth import get_current_user, require_role, require_role_if_status_in
-from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, neighbour_dates
+from app.clock import now_harare
+from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, future_time_message, neighbour_dates
 from app.audit import decision_stamp, has_columns
 from app.leave_conflicts import conflict_message as leave_conflict_message, overlapping_leave
 from app.concurrency import assert_unchanged, touch
@@ -309,6 +310,11 @@ def _get_overtime_by_id(overtime_id: int, current_user: dict):
         raise server_error(e, "Loading overtime")
 
 
+def _future_refusal(day: object, start: object, end: object) -> Optional[str]:
+    """Why this work date/time cannot be saved yet, on the site clock (Africa/Harare), or None when it has been reached."""
+    return future_time_message(day, start, end, now_harare())
+
+
 def _overlapping_request(employee_id: Optional[str], day: Optional[str], start: Optional[str], end: Optional[str], ignore_id: Any = None, *, employee_db_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Another live request of this person whose time overlaps the window, or None (also None when there is no window to compare)."""
     if not ((employee_id or employee_db_id) and day and start and end):
@@ -355,6 +361,11 @@ def _create_overtime(overtime: OvertimeCreate, current_user: dict):
             person_link = {"employee_id": mine_number, "employee_db_id": person["id"]}
             employee_name = " ".join(f"{person.get('first_name') or ''} {person.get('last_name') or ''}".split()) or employee_name
         logger.info(f"Creating overtime for: {overtime.employee_name}")
+
+        # Overtime can only be recorded for time already reached on the site clock; the browser mirrors this, the server decides.
+        future = _future_refusal(overtime.date, overtime.start_time, overtime.end_time)
+        if future:
+            raise HTTPException(status_code=422, detail=future)
 
         # The browser only warns; this is the check that holds when a second laptop or a stale page submits the same time again.
         clash = _overlapping_request(person_link["employee_id"], overtime.date, overtime.start_time, overtime.end_time,
@@ -512,6 +523,17 @@ async def bulk_edit_overtime(
             # New times drive the hours, exactly as a single edit that switches to times does.
             patch["hours"] = None
         if patch.get("date") or "start_time" in patch:
+            # A moved date/time that has not been reached on the site clock yet is refused per request, naming the reason.
+            future_rows = {row.get("id"): row for row in existing}
+            for i in list(editable):
+                row = future_rows.get(i)
+                if not row:
+                    continue
+                merged_future = {**row, **{k: patch[k] for k in ("date", "start_time", "end_time") if k in patch}}
+                refusal = _future_refusal(merged_future.get("date"), merged_future.get("start_time"), merged_future.get("end_time"))
+                if refusal:
+                    editable.remove(i)
+                    errors.append(f"Request #{i} was not moved: {refusal}")
             # Moving requests to another date or time must not land them on top of the person's other live requests.
             by_id = {row.get("id"): row for row in existing}
             for i in list(editable):
@@ -581,6 +603,13 @@ async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorizati
         # Moving a request onto another time, person or date, or reopening a rejected one, must not land on top of
         # another live request. Approving or rejecting leaves the time alone, so it is never blocked by this.
         merged = {**existing_row, **data_to_update}
+        # Saving a new work date or times that the site clock has not reached yet is refused (a correction
+        # back to a reached date/time, like the edit that fixes a wrongly-dated entry, passes). Edits that
+        # leave date and times untouched — notes, approval — are not re-judged against the clock.
+        if any(key in data_to_update for key in ('date', 'start_time', 'end_time')):
+            future = _future_refusal(merged.get('date'), merged.get('start_time'), merged.get('end_time'))
+            if future:
+                raise HTTPException(status_code=422, detail=future)
         moved = any(key in data_to_update and data_to_update[key] != existing_row.get(key) for key in ('employee_id', 'date', 'start_time', 'end_time'))
         reopened = existing_status in INACTIVE_STATUSES and str(merged.get('status') or 'pending').lower() not in INACTIVE_STATUSES
         if viewer_scope(current_user) is not None and "employee_id" in data_to_update:

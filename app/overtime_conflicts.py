@@ -12,7 +12,7 @@
 # Requests entered as hours only (no start and end times) carry no time window, so they cannot be compared.
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Iterable, Optional
 
 # A request in either of these states no longer claims the time.
@@ -87,6 +87,33 @@ def find_conflict(
         theirs = time_window(row.get("date"), row.get("start_time"), row.get("end_time"))
         if theirs is not None and mine[0] < theirs[1] and theirs[0] < mine[1]:
             return row
+    return None
+
+
+FUTURE_TIME_MESSAGE = "That overtime time hasn’t been reached yet. Check the work date and time."
+
+
+def future_time_message(day: object, start: object, end: object, now: datetime) -> Optional[str]:
+    """The refusal sentence when the claimed time is still ahead of `now` (site clock), or None when it has been reached.
+
+    A timed request claims its whole window, so its end (on the 07:00 shift-date interpretation of
+    `time_window`) must have been reached — that also covers a start still ahead. A request with no usable
+    clock times (hours only) claims no specific time, so only its work date is checked: today is allowed,
+    a date after today is not. Unparseable values return None; shape validation elsewhere owns those.
+    """
+    window = time_window(day, start, end)
+    if window is not None:
+        now_minutes = now.toordinal() * _MINUTES_PER_DAY + now.hour * 60 + now.minute
+        # Minute precision: an end time equal to the current minute has been reached.
+        if window[1] > now_minutes:
+            return FUTURE_TIME_MESSAGE
+        return None
+    try:
+        worked = date.fromisoformat(str(day)[:10])
+    except ValueError:
+        return None
+    if worked > now.date():
+        return FUTURE_TIME_MESSAGE
     return None
 
 
