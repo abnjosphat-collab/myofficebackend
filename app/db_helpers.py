@@ -5,8 +5,11 @@ that was previously repeated across routers. Callers pass their database client
 explicitly so route tests can continue to inject a fake Supabase client.
 """
 
+import logging
+import time
 from typing import Any, Callable, List, Optional, TypeVar
 
+import httpx
 from fastapi import HTTPException
 
 from app.scope import apply_list_scope
@@ -15,6 +18,15 @@ T = TypeVar("T")
 
 # PostgREST / Supabase default page size — unbounded .execute() silently truncates here.
 POSTGREST_PAGE_SIZE = 1000
+
+logger = logging.getLogger(__name__)
+
+# Transport failures that waiting a moment can fix (a dropped connection, a
+# read error, a timeout while Supabase or this service is waking). One retry
+# of the same page range recovers a momentary blip inside the request that
+# hit it, instead of surfacing a 500 the client must cycle through again.
+_TRANSIENT_READ_ERRORS = (httpx.TransportError, ConnectionError, TimeoutError)
+_PAGE_RETRY_DELAY_SECONDS = 0.3
 
 # db (the Supabase client) is a required parameter here, not a module-level
 # import — every router's tests monkeypatch that router's own `supabase` name
@@ -64,6 +76,11 @@ def fetch_all_pages(
 ) -> List[dict]:
     """Fetch every PostgREST page until a short page is returned.
 
+    A page read that fails with a transient transport error (see
+    ``_TRANSIENT_READ_ERRORS``) is retried once, same range, after a short
+    pause. A second failure, and any non-transport failure, propagates
+    unchanged — this helper never invents rows or swallows errors.
+
     Args:
         fetch_range: Callable receiving inclusive start and end offsets.
         page_size: Number of rows requested per page.
@@ -77,8 +94,10 @@ def fetch_all_pages(
     while True:
         try:
             raw = fetch_range(start, start + page_size - 1)
-        except Exception:
-            raise
+        except _TRANSIENT_READ_ERRORS as exc:
+            logger.warning("Retrying page read after transient error (%s): %s", type(exc).__name__, exc)
+            time.sleep(_PAGE_RETRY_DELAY_SECONDS)
+            raw = fetch_range(start, start + page_size - 1)
         batch = extract_rows(raw)
         out.extend(batch)
         if len(batch) < page_size:
