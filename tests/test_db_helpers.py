@@ -5,11 +5,12 @@
 # indirectly — despite a regression here having the widest possible blast radius in
 # the backend. Explicit, isolated tests lock in the actual contract.
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
 from app.db_helpers import (
-    get_or_404, apply_date_range, or_ilike, distinct_suggestions, status_choice_validator,
+    fetch_all_pages, get_or_404, apply_date_range, or_ilike, distinct_suggestions, status_choice_validator,
 )
 
 
@@ -166,6 +167,72 @@ async def test_distinct_suggestions_swallows_errors_to_empty_list(caplog):
     db = _SuggestDB([], raise_error=True)
     result = await distinct_suggestions(db, "reports", "department", None, "department")
     assert result == []
+
+
+# ─── fetch_all_pages ─────────────────────────────────────────────────────────────────
+
+def test_fetch_all_pages_returns_every_page_in_order():
+    pages = {(0, 1): [{"id": 1}, {"id": 2}], (2, 3): [{"id": 3}]}
+    calls = []
+
+    def fetch_range(start, end):
+        calls.append((start, end))
+        return _Resp(pages[(start, end)])
+
+    assert fetch_all_pages(fetch_range, page_size=2) == [{"id": 1}, {"id": 2}, {"id": 3}]
+    assert calls == [(0, 1), (2, 3)]
+
+
+def test_fetch_all_pages_retries_a_transient_read_error_once_on_the_same_range():
+    # The midday Personnel failure: one httpx.ReadError from PostgREST turned
+    # the whole register read into a 500. The same range retried once recovers.
+    calls = []
+
+    def fetch_range(start, end):
+        calls.append((start, end))
+        if len(calls) == 1:
+            raise httpx.ReadError("connection reset", request=httpx.Request("GET", "http://x"))
+        return _Resp([{"id": 1}])
+
+    assert fetch_all_pages(fetch_range, page_size=2) == [{"id": 1}]
+    assert calls == [(0, 1), (0, 1)]
+
+
+def test_fetch_all_pages_retries_only_the_failed_page():
+    calls = []
+
+    def fetch_range(start, end):
+        calls.append((start, end))
+        if (start, end) == (2, 3) and calls.count((2, 3)) == 1:
+            raise httpx.ConnectTimeout("timed out", request=httpx.Request("GET", "http://x"))
+        return _Resp([{"id": start + 1}, {"id": start + 2}] if end == 1 else [{"id": 3}])
+
+    assert fetch_all_pages(fetch_range, page_size=2) == [{"id": 1}, {"id": 2}, {"id": 3}]
+    assert calls == [(0, 1), (2, 3), (2, 3)]
+
+
+def test_fetch_all_pages_propagates_a_second_transient_failure():
+    calls = []
+
+    def fetch_range(start, end):
+        calls.append((start, end))
+        raise httpx.ReadError("still down", request=httpx.Request("GET", "http://x"))
+
+    with pytest.raises(httpx.ReadError):
+        fetch_all_pages(fetch_range, page_size=2)
+    assert calls == [(0, 1), (0, 1)]  # one retry, never a loop
+
+
+def test_fetch_all_pages_does_not_retry_non_transient_errors():
+    calls = []
+
+    def fetch_range(start, end):
+        calls.append((start, end))
+        raise ValueError("bad query")
+
+    with pytest.raises(ValueError):
+        fetch_all_pages(fetch_range, page_size=2)
+    assert calls == [(0, 1)]
 
 
 # ─── status_choice_validator ─────────────────────────────────────────────────────────
