@@ -29,7 +29,7 @@ guessed from names.
 
 | Table | Endpoints (method path) | Notes |
 |---|---|---|
-| employees | GET POST /api/employees; GET /api/employees/search/{query}; POST /api/employees/bulk-normalize; GET PUT DELETE /api/employees/{employee_id} | Row `section` is the anchor. Create forces viewer's section; edit cannot move a person out. Exempt: /health, /health/status |
+| employees | GET POST /api/employees; GET /api/employees/search/{query}; POST /api/employees/bulk-normalize; PATCH /api/employees/{id}/profile-contact; GET PUT DELETE /api/employees/{employee_id} | Row `section` is the anchor. Create forces viewer's section; edit cannot move a person out. Exempt: /health, /health/status |
 | leaves | GET POST /api/leaves; GET /api/leaves/stats/summary; GET PATCH DELETE /api/leaves/{leave_id}; POST /api/leaves/bulk-status | Through `employee_id` |
 | overtime | GET POST /api/overtime; POST /api/overtime/analyze; POST /api/overtime/bulk-edit; POST /api/overtime/bulk-status; GET PATCH DELETE /api/overtime/{overtime_id}; POST /api/overtime/{overtime_id}/take-as-leave | Through person. Reads `equipment(name)` only to cross-match reason text — non-row use (X). |
 | timesheets | GET POST /api/timesheets; GET /api/timesheets/stats/summary; GET PATCH DELETE /api/timesheets/{entry_id} | Through person — NOTE `employee_id` is the INT db id here, TEXT register id in leaves/overtime. Roster/grid/export all read these |

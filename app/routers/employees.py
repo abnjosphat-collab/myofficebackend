@@ -256,6 +256,35 @@ class BulkNormalizeResponse(BaseModel):
     errors: List[str] = Field(default_factory=list)
 
 
+class ProfileContactPatch(BaseModel):
+    """Reviewed profile-contact update: set id_number and/or email only.
+
+    ``expected_updated_at`` is the version the reviewer snapshot held, and
+    ``expected_id_number`` / ``expected_email`` are the current values from
+    that same snapshot ('' when the field was blank). The server writes a
+    field only when the stored value still matches the snapshot — or already
+    equals the new value, which makes a rerun a no-op. Clearing a field is
+    not offered here; the employee form owns that.
+    """
+    id_number: Optional[str] = Field(None, max_length=50)
+    email: Optional[str] = None
+    expected_updated_at: str = Field(..., min_length=1)
+    expected_id_number: Optional[str] = None
+    expected_email: Optional[str] = None
+
+    @validator('email')
+    def clean_email(cls, v):
+        # The same rule as the employee form (Employee.clean_email).
+        if v is None:
+            return None
+        text = v.strip() if isinstance(v, str) else v
+        if not text:
+            return None
+        if not re.match(r'^\S+@\S+\.\S+$', text):
+            raise ValueError('Enter a valid email address.')
+        return text
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 # Records that refer to a person by their employee_id text. Changing the id must carry their history with it, or the
@@ -464,6 +493,95 @@ async def bulk_normalize_employees(body: BulkNormalizeRequest, current_user: dic
         await invalidate_namespace("employees")
 
     return BulkNormalizeResponse(succeeded=succeeded, failed=failed, errors=errors[:25])
+
+
+def _norm_email(value) -> str:
+    return str(value or '').strip().lower()
+
+
+def _ilike_exact(value: str) -> str:
+    """An ilike pattern matching exactly `value` (% and _ stay literal)."""
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+@router.patch("/{id}/profile-contact")
+async def update_employee_profile_contact(id: int, body: ProfileContactPatch, current_user: dict = Depends(require_role('manager'))):
+    """Apply a reviewed id_number/email fill or replacement to one employee.
+
+    Manager-only and field-scoped: nothing else on the record can change, so
+    legacy rows that a full-form save would reject (blank designation, for
+    example) can still receive a reviewed contact correction. A field is
+    written only when the stored value still matches the reviewer's snapshot
+    (``expected_id_number`` / ``expected_email``, compared normalised) and the
+    record version still matches ``expected_updated_at``; a value that
+    already equals the new one is a no-op, so reruns are idempotent. A spoiled
+    snapshot or a value already recorded for another employee is a 409.
+    """
+    try:
+        raw = body.model_dump(exclude_unset=True)
+        requested = [f for f in ("id_number", "email") if f in raw]
+        if not requested:
+            raise HTTPException(422, detail="Send an id_number or email to update.")
+        for field in requested:
+            if raw[field] is None:
+                raise HTTPException(422, detail=f"The {field} cannot be cleared here; use the employee form.")
+            if f"expected_{field}" not in raw:
+                raise HTTPException(422, detail=f"expected_{field} is required when updating {field}.")
+
+        existing_rows = _data(
+            supabase.table("employees").select("*").eq("id", id).execute()
+        )
+        if not existing_rows:
+            raise HTTPException(404, detail=f"Employee #{id} not found")
+        existing = existing_rows[0]
+        if viewer_scope(current_user) is not None:
+            assert_row_visible(current_user, "employees", existing, detail=f"Employee #{id} not found")
+        assert_unchanged(existing, body.expected_updated_at)
+
+        labels = {"id_number": "ID number", "email": "email"}
+        payload: dict = {}
+        if "id_number" in requested:
+            new_id = normalize_national_id(raw["id_number"])
+            if not new_id:
+                raise HTTPException(422, detail="The ID number cannot be blank.")
+            current_id = normalize_national_id(existing.get("id_number"))
+            if current_id != new_id:
+                if current_id != normalize_national_id(raw.get("expected_id_number")):
+                    raise HTTPException(409, detail=f"The {labels['id_number']} on this record changed since it was reviewed. Reload it to see the current value, then apply the change again.")
+                clash = _data(
+                    supabase.table("employees").select("id")
+                    .ilike("id_number", _ilike_exact(new_id)).neq("id", id).execute()
+                )
+                if clash:
+                    raise HTTPException(409, detail="That ID number is already recorded for another employee.")
+                payload["id_number"] = new_id
+        if "email" in requested:
+            new_email = raw["email"]
+            if _norm_email(existing.get("email")) != _norm_email(new_email):
+                if _norm_email(existing.get("email")) != _norm_email(raw.get("expected_email")):
+                    raise HTTPException(409, detail=f"The {labels['email']} on this record changed since it was reviewed. Reload it to see the current value, then apply the change again.")
+                clash = _data(
+                    supabase.table("employees").select("id")
+                    .ilike("email", _ilike_exact(new_email)).neq("id", id).execute()
+                )
+                if clash:
+                    raise HTTPException(409, detail="That email is already recorded for another employee.")
+                payload["email"] = new_email
+
+        if not payload:
+            return _dates_from_db(existing)
+        touch(existing, payload)
+        rows = _data(
+            supabase.table("employees").update(payload).eq("id", id).execute()
+        )
+        if not rows:
+            raise server_error(RuntimeError("Supabase returned no row for the update"), "Updating employee contact details")
+        await invalidate_namespace("employees")
+        return _dates_from_db(rows[0])
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Updating employee contact details")
 
 
 _LOOKUP_COLUMNS = "id,employee_id,first_name,last_name,designation,department,section,phone,employment_type"
