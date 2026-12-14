@@ -9,7 +9,7 @@ app/vehicle_status.py (pure, unit-tested).
 Run supabase_migration_vehicles.sql in Supabase before using this router.
 """
 from datetime import datetime
-from typing import Optional
+from typing import Optional, cast
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -113,16 +113,16 @@ router: APIRouter = CrudRouter(
 @router.get("/dashboard", dependencies=[Depends(get_current_user)])
 async def vehicle_dashboard():
     try:
-        vehicles = supabase.table("vehicles").select("*").order("fleet_number").execute().data or []
-        readings = (
+        vehicles = cast(list[dict], supabase.table("vehicles").select("*").order("fleet_number").execute().data or [])
+        readings = cast(list[dict], (
             supabase.table("vehicle_readings").select("*")
             .order("reading_date", desc=True).order("id", desc=True).execute().data or []
-        )
-        services = (
+        ))
+        services = cast(list[dict], (
             supabase.table("vehicle_services").select("*")
             .order("service_date", desc=True).order("id", desc=True).execute().data or []
-        )
-        plans = supabase.table("vehicle_service_plans").select("*").execute().data or []
+        ))
+        plans = cast(list[dict], supabase.table("vehicle_service_plans").select("*").execute().data or [])
     except Exception as e:
         raise server_error(e, "Loading the fleet dashboard")
 
@@ -218,10 +218,10 @@ async def upsert_service_plan(vehicle_type: str, data: ServicePlanUpsert, curren
     payload = data.model_dump(exclude_unset=True)
     now = datetime.utcnow().isoformat()
     try:
-        existing = (
+        existing = cast(list[dict], (
             supabase.table("vehicle_service_plans").select("id")
             .eq("vehicle_type", vehicle_type).execute().data or []
-        )
+        ))
         if existing:
             r = supabase.table("vehicle_service_plans").update({**payload, "updated_at": now}).eq("id", existing[0]["id"]).execute()
         else:

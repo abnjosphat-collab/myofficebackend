@@ -63,7 +63,7 @@ def _dimension(left, interval, soon_left):
     pct = left / interval
     if left <= 0:
         return "due", pct
-    if left <= soon_left:
+    if soon_left is not None and left <= soon_left:
         return "soon", pct
     return "ok", pct
 
@@ -115,8 +115,10 @@ def compute_status(vehicle: dict, latest_reading: Optional[dict], latest_service
     if months_interval:
         days_left = (_add_months(base_date, months_interval) - today).days
 
-    km_state, km_pct = _dimension(km_left, km_interval, km_interval * DUE_SOON_PCT if km_interval else None)
-    hours_state, hours_pct = _dimension(hours_left, hours_interval, hours_interval * DUE_SOON_PCT if hours_interval else None)
+    km_soon = km_interval * DUE_SOON_PCT if km_interval is not None else None
+    hours_soon = hours_interval * DUE_SOON_PCT if hours_interval is not None else None
+    km_state, km_pct = _dimension(km_left, km_interval, km_soon)
+    hours_state, hours_pct = _dimension(hours_left, hours_interval, hours_soon)
     # Months dimension works in days: due at <= 0, soon within DUE_SOON_DAYS.
     months_state = None
     months_pct = None
@@ -155,5 +157,5 @@ def compute_status(vehicle: dict, latest_reading: Optional[dict], latest_service
 def status_sort_key(status: dict):
     """Worst-first ordering for the dashboard: due, soon, no_reading, no_plan, ok;
     within a state, the smallest remaining fraction first."""
-    pcts = [p for p in (status.get("km_pct_left"), status.get("hours_pct_left")) if p is not None]
-    return (_STATE_ORDER.get(status.get("state"), 9), min(pcts) if pcts else 9.9)
+    pcts = [p for p in (status.get("km_pct_left"), status.get("hours_pct_left")) if isinstance(p, (int, float))]
+    return (_STATE_ORDER.get(str(status.get("state") or ""), 9), min(pcts) if pcts else 9.9)
