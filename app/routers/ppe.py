@@ -746,6 +746,8 @@ async def get_ppe_stats(current_user: dict = Depends(get_current_user)):
 
         expired = 0
 
+        invalid_expiry = 0
+
 
 
         for record in records_all:
@@ -776,7 +778,10 @@ async def get_ppe_stats(current_user: dict = Depends(get_current_user)):
 
                 except (ValueError, TypeError):
 
-                    # Handle invalid date formats
+                    # Counted, not crashed on — and no longer silently dropped: a malformed
+                    # expiry date must stay visible so the record can be repaired.
+
+                    invalid_expiry += 1
 
                     continue
 
@@ -801,7 +806,9 @@ async def get_ppe_stats(current_user: dict = Depends(get_current_user)):
 
             "expiring_soon": expiring_soon,
 
-            "expired": expired
+            "expired": expired,
+
+            "invalid_expiry": invalid_expiry
 
         }
 
