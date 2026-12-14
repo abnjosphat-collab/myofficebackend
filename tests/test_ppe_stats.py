@@ -72,6 +72,7 @@ async def test_empty_records_is_all_zero(patch_supabase):
     assert stats["total_records"] == 0
     assert stats["expired"] == 0
     assert stats["expiring_soon"] == 0
+    assert stats["invalid_expiry"] == 0
 
 
 async def test_expired_record_is_counted(patch_supabase):
@@ -113,13 +114,21 @@ async def test_expired_item_with_non_active_status_is_not_counted(patch_supabase
     assert stats["expiring_soon"] == 0
 
 
-async def test_malformed_expiry_date_is_skipped_not_a_crash(patch_supabase):
+async def test_malformed_expiry_date_is_counted_not_a_crash(patch_supabase):
     records = [{"id": 1, "employee_id": "E1", "status": "active", "condition": "good", "expiry_date": "not-a-date"}]
     patch_supabase(records)
     stats = await get_ppe_stats()
     assert stats["expired"] == 0
     assert stats["expiring_soon"] == 0
+    assert stats["invalid_expiry"] == 1  # surfaced so the record can be repaired, not silently dropped
     assert stats["total_records"] == 1  # still counted as a record, just not in the expiry buckets
+
+
+async def test_malformed_expiry_on_non_active_record_is_not_counted(patch_supabase):
+    records = [{"id": 1, "employee_id": "E1", "status": "replaced", "condition": "worn", "expiry_date": "not-a-date"}]
+    patch_supabase(records)
+    stats = await get_ppe_stats()
+    assert stats["invalid_expiry"] == 0
 
 
 async def test_status_and_condition_breakdowns_and_unique_employees(patch_supabase):

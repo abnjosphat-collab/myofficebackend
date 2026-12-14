@@ -2,7 +2,7 @@
   "include": ["app"],
   "exclude": ["**/__pycache__", ".venv", "venv"],
   "venvPath": ".",
-  "venv": ".venv",
+  "venv": "venv",
   "typeCheckingMode": "basic",
   "reportMissingImports": true
 }
