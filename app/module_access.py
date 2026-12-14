@@ -78,6 +78,7 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     "tools_workspace": "/tools",
     "tools_workspace_set_types": "/tools",
     "drivers": "/drivers",
+    "vehicles": "/vehicles",
     "saved_quotations": "/quotations",
     "tasks_events": "/tasks-events",
     "usage": "/usage-analyzer",
