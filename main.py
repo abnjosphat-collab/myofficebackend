@@ -287,6 +287,7 @@ for _name, _prefix, _tags, _key in [
     ("tools_workspace_set_types", "/api/tools-workspace", ["Tools Workspace Prototype"], "tools_workspace_set_types"),
     ("drivers", "/api/drivers", ["Drivers"], None),
     ("vehicles", "/api/vehicles", ["Vehicles"], None),
+    ("checklists", "/api/checklists", ["Checklists"], None),
     ("emaint_import", "/api/emaint-import", ["eMaint Import"], None),
     ("lookup_lists", "/api/lookup-lists", ["Lookup Lists"], None),
     ("ppe_order_list", "/api/ppe-order-list", ["PPE Order List"], None),
