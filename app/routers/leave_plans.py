@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import get_current_user
 from app.crud_router import CrudRouter
+from app.scope import apply_list_scope, person_ids_for
 from app.supabase_client import supabase
 
 
@@ -73,24 +74,32 @@ router: APIRouter = CrudRouter(
 ).router
 
 
-@router.get("/month", dependencies=[Depends(get_current_user)])
+@router.get("/month")
 async def month_view(
     from_date: date = Query(..., alias="from"),
     to_date: date = Query(..., alias="to"),
+    current_user: dict = Depends(get_current_user),
 ):
     """Plans overlapping [from, to] plus approved Leaves overlapping the same range,
-    normalised to one entry shape. Date overlap is server-side on both tables."""
+    normalised to one entry shape. Date overlap is server-side on both tables, and
+    a project-scoped viewer only sees their own people's rows (leaves go through
+    the scope registry; plans filter on the same person set)."""
+    person_ids = person_ids_for(supabase, current_user)
     plans = cast(list[dict], (
         supabase.table("leave_plans").select("*")
         .lte("date_from", to_date.isoformat()).gte("date_to", from_date.isoformat())
         .order("date_from").execute().data or []
     ))
-    leaves = cast(list[dict], (
+    if person_ids is not None:
+        allowed = person_ids.get("register", set())
+        plans = [p for p in plans if str(p.get("employee_id")) in allowed]
+    leaves_query = (
         supabase.table("leaves").select("id, employee_id, employee_name, leave_type, start_date, end_date, status")
         .eq("status", "approved")
         .lte("start_date", to_date.isoformat()).gte("end_date", from_date.isoformat())
-        .order("start_date").execute().data or []
-    ))
+    )
+    leaves_query = apply_list_scope(leaves_query, current_user, "leaves", supabase, person_ids)
+    leaves = cast(list[dict], leaves_query.order("start_date").execute().data or [])
     entries = [
         {
             "id": p["id"], "source": p.get("source") or "plan", "leave_id": None,
