@@ -296,6 +296,61 @@ def _set_one_size(fields: dict, ppe_type: Optional[str]) -> None:
     if key in {"helmet", "cap_lamp_belt"}:
         fields["size"] = "OSFA"
 
+
+def _iso_date(value) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    return str(value)[:10]
+
+
+def _history_snapshot(row: dict) -> dict:
+    """One past issue of a continuing record, as it was before the new issue replaced it."""
+    return {
+        "issue_date": _iso_date(row.get("issue_date")),
+        "expiry_date": _iso_date(row.get("expiry_date")),
+        "item_name": row.get("item_name"),
+        "size": row.get("size"),
+        "issued_by": row.get("issued_by"),
+        "condition": row.get("condition"),
+        "notes": row.get("notes"),
+        "status": row.get("status"),
+        "premature_failure": bool(row.get("premature_failure")),
+        "failure_reason": row.get("failure_reason"),
+    }
+
+
+def _continuing_record(person: dict, ppe_type: str, department: str) -> Optional[dict]:
+    """The person's one continuing record for this kind of PPE, or None when they hold none yet.
+
+    A re-issue folds into this record (the issue it replaces moves into its issue_history)
+    instead of creating a second row nobody can tell apart. An active record wins over a
+    closed one; archived records are frozen history and never fold.
+    """
+    candidates: list[dict] = []
+    if person.get("id") is not None:
+        candidates += rows(supabase.table("ppe_records").select("*")
+                           .eq("employee_db_id", person["id"]).eq("ppe_type", ppe_type)
+                           .eq("department", department).execute())
+    if person.get("employee_id"):
+        candidates += rows(supabase.table("ppe_records").select("*")
+                           .eq("employee_id", person["employee_id"]).eq("ppe_type", ppe_type)
+                           .eq("department", department).is_("employee_db_id", "null").execute())
+    def _mine(r: dict) -> bool:
+        # Exact re-check in Python as well as in the query: only this person's record for this kind counts.
+        if str(r.get("ppe_type") or "") != ppe_type or str(r.get("department") or "") != department:
+            return False
+        if person.get("id") is not None and str(r.get("employee_db_id") or "") == str(person["id"]):
+            return True
+        return bool(person.get("employee_id")) and r.get("employee_db_id") is None \
+            and str(r.get("employee_id") or "") == str(person["employee_id"])
+
+    live = [r for r in candidates if _mine(r) and str(r.get("status") or "active").strip().lower() != "archived"]
+    if not live:
+        return None
+    live.sort(key=lambda r: (_iso_date(r.get("issue_date")) or "", int(r.get("id") or 0)))
+    actives = [r for r in live if str(r.get("status") or "active").strip().lower() == "active"]
+    return (actives or live)[-1]
+
 # Helper function to convert dates in records
 
 # PPE Records Endpoints
@@ -439,7 +494,19 @@ async def create_ppe_record(record: PPEIssueCreate, current_user: dict = Depends
 
         
 
-        response = supabase.table("ppe_records").insert(data_to_insert).execute()
+        continuing = _continuing_record(person, record.ppe_type, data_to_insert.get("department") or "")
+
+        if continuing:
+            # One continuing record per item: the new issue takes over the record and the issue
+            # it replaces moves into its history, instead of a second lookalike row.
+            fold = {k: v for k, v in data_to_insert.items() if k != "created_at"}
+            prior = continuing.get("issue_history")
+            fold["issue_history"] = [*(prior if isinstance(prior, list) else []), _history_snapshot(continuing)]
+            fold["updated_at"] = datetime.utcnow().isoformat()
+            response = supabase.table("ppe_records").update(fold).eq("id", continuing["id"]).execute()
+        else:
+            data_to_insert["issue_history"] = []
+            response = supabase.table("ppe_records").insert(data_to_insert).execute()
 
 
 
@@ -455,7 +522,7 @@ async def create_ppe_record(record: PPEIssueCreate, current_user: dict = Depends
 
         else:
 
-            raise server_error(RuntimeError("Supabase returned no row for the insert"), "Creating PPE record")
+            raise server_error(RuntimeError("Supabase returned no row for the save"), "Creating PPE record")
 
             
 
@@ -573,6 +640,11 @@ async def update_ppe_record(record_id: int, updated: PPEIssueUpdate, current_use
             data_to_update['expiry_date'] = data_to_update['expiry_date'].isoformat()
 
             
+
+        # Renewing (a new issue date) keeps the issue it replaces in the record's history.
+        if data_to_update.get('issue_date') and str(data_to_update['issue_date'])[:10] != _iso_date(existing.get('issue_date')):
+            prior = existing.get("issue_history")
+            data_to_update["issue_history"] = [*(prior if isinstance(prior, list) else []), _history_snapshot(existing)]
 
         touch(existing, data_to_update)
 
@@ -1370,7 +1442,18 @@ async def _event_issue(entry: PPEEventIn, actor: str, current_user: dict) -> dic
     if entry.size is not None:
         data["size"] = entry.size
     _set_one_size(data, entry.ppe_type)
-    response = supabase.table("ppe_records").insert(data).execute()
+    continuing = _continuing_record(person, entry.ppe_type, dept)
+
+    if continuing:
+        # Same continuing-record rule as a plain issue: fold in, keep the replaced issue as history.
+        fold = {k: v for k, v in data.items() if k != "created_at"}
+        prior = continuing.get("issue_history")
+        fold["issue_history"] = [*(prior if isinstance(prior, list) else []), _history_snapshot(continuing)]
+        fold["updated_at"] = datetime.utcnow().isoformat()
+        response = supabase.table("ppe_records").update(fold).eq("id", continuing["id"]).execute()
+    else:
+        data["issue_history"] = []
+        response = supabase.table("ppe_records").insert(data).execute()
 
     created = one_row(response)
 
