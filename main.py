@@ -289,6 +289,7 @@ for _name, _prefix, _tags, _key in [
     ("vehicles", "/api/vehicles", ["Vehicles"], None),
     ("checklists", "/api/checklists", ["Checklists"], None),
     ("leave_plans", "/api/leave-plans", ["Leave Plans"], None),
+    ("notifications", "/api/notifications", ["Notifications"], None),
     ("emaint_import", "/api/emaint-import", ["eMaint Import"], None),
     ("lookup_lists", "/api/lookup-lists", ["Lookup Lists"], None),
     ("ppe_order_list", "/api/ppe-order-list", ["PPE Order List"], None),
