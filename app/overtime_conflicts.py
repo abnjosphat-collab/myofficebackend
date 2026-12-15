@@ -96,16 +96,24 @@ FUTURE_TIME_MESSAGE = "That overtime time hasn’t been reached yet. Check the w
 def future_time_message(day: object, start: object, end: object, now: datetime) -> Optional[str]:
     """The refusal sentence when the claimed time is still ahead of `now` (site clock), or None when it has been reached.
 
-    A timed request claims its whole window, so its end (on the 07:00 shift-date interpretation of
-    `time_window`) must have been reached — that also covers a start still ahead. A request with no usable
-    clock times (hours only) claims no specific time, so only its work date is checked: today is allowed,
-    a date after today is not. Unparseable values return None; shape validation elsewhere owns those.
+    A timed request claims its whole window, so its end must have been reached — that also covers a start
+    still ahead. The end is read two ways and either suffices: on the 07:00 shift-date interpretation of
+    `time_window` (a start before 07:00 belongs to the morning after the recorded date), and on the plain
+    calendar reading (the recorded date is the day the times happened). Management has not settled which
+    dating is canonical, so the same completed overtime may be dated today or yesterday; it is refused only
+    while it is still ahead under both readings. A request with no usable clock times (hours only) claims
+    no specific time, so only its work date is checked: today is allowed, a date after today is not.
+    Unparseable values return None; shape validation elsewhere owns those.
     """
     window = time_window(day, start, end)
     if window is not None:
         now_minutes = now.toordinal() * _MINUTES_PER_DAY + now.hour * 60 + now.minute
         # Minute precision: an end time equal to the current minute has been reached.
-        if window[1] > now_minutes:
+        calendar_end = window[1]
+        begin = _clock_minutes(start)
+        if begin is not None and begin < _SHIFT_START_MINUTES:
+            calendar_end -= _MINUTES_PER_DAY
+        if window[1] > now_minutes and calendar_end > now_minutes:
             return FUTURE_TIME_MESSAGE
         return None
     try:

@@ -266,6 +266,23 @@ def test_future_time_rule_pure():
     assert future_time_message("2026-12-09", "22:00", "06:00", NOW) == FUTURE_TIME_MESSAGE  # overnight tonight
 
 
+def test_future_time_accepts_either_dating_once_reached():
+    # The same completed morning overtime (05:00-07:00) dated today (calendar reading) or yesterday
+    # (07:00 shift-date reading) passes once reached; management has not settled which dating is
+    # canonical, so both are allowed for now.
+    assert future_time_message("2026-12-09", "05:00", "07:00", NOW) is None  # dated today
+    assert future_time_message("2026-12-08", "05:00", "07:00", NOW) is None  # dated yesterday
+    # Still refused while the time is ahead under both readings.
+    assert future_time_message("2026-12-09", "05:00", "07:00", datetime(2026, 12, 9, 6, 0, tzinfo=HARARE)) == FUTURE_TIME_MESSAGE
+    assert future_time_message("2026-12-10", "05:00", "07:00", NOW) == FUTURE_TIME_MESSAGE
+
+
+async def test_creating_today_dated_morning_overtime_is_allowed(fake, frozen_now):
+    f = fake([])
+    await create_overtime(_create(date="2026-12-09", start_time="05:00", end_time="07:00"), current_user=USER)
+    assert len(f.inserted()) == 1
+
+
 async def test_creating_future_overtime_is_refused_422(fake, frozen_now):
     f = fake([])
     with pytest.raises(HTTPException) as exc:
