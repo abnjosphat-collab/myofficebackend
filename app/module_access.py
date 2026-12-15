@@ -80,6 +80,7 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     "drivers": "/drivers",
     "vehicles": "/vehicles",
     "checklists": "/equipment",
+    "leave_plans": "/leave-plans",
     "saved_quotations": "/quotations",
     "tasks_events": "/tasks-events",
     "usage": "/usage-analyzer",
