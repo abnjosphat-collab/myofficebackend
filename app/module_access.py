@@ -32,6 +32,7 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     "ppe_budget": "/ppe",
     # Always allowed: own profile, settings pick-lists, shared photo upload.
     "signatures": None,
+    "notifications": None,
     "lookup_lists": None,
     "photos": None,
     # Company data, one module each. Routers without their own page ride
