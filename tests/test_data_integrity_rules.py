@@ -89,6 +89,7 @@ OVERLAP_RULE_APPLIED = {
 
 # router file -> why two records may legitimately cover the same time
 OVERLAP_EXEMPT = {
+    "leave_plans.py": "forward plans are tentative by design: a person may hold overlapping plan entries, and approved leave is unioned read-only at read time; the binding no-overlap rule for real leave lives in leaves.py (overlapping_leave)",
     "timesheets.py": "one entry per person per day (unique on employee and date); start/end are the hours within that one day",
     "daily_reports.py": "call-out times inside one daily report; a report is not a claim on someone's time",
     "contractors.py": "a contractor can run several jobs at once; jobs are not a person's time",
