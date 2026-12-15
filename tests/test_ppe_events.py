@@ -34,6 +34,10 @@ class _FakeQuery:
         self._filters[field] = value
         return self
 
+    def is_(self, field, value):
+        self._filters[field] = None
+        return self
+
     def range(self, start, end):
         self._range = (start, end)
         return self
@@ -181,6 +185,19 @@ async def test_issue_duplicate_same_day_conflicts(ppe_events_env):
     with pytest.raises(HTTPException) as exc:
         await record_ppe_event(_issue(key="k-2"), _manager())
     assert exc.value.status_code == 409
+
+
+async def test_issue_folds_into_the_continuing_record(ppe_events_env):
+    ppe_events_env["records"].append(
+        {"id": 7, "employee_id": "C1001", "employee_name": "Tendai Moyo", "department": "Mining",
+         "ppe_type": "jacket", "issue_date": "2026-01-02", "expiry_date": "2028-01-02",
+         "status": "active", "issue_history": []})
+    result = await record_ppe_event(_issue(key="k-fold"), _manager())
+    assert result["record_id"] == 7
+    assert len(ppe_events_env["records"]) == 1
+    kept = ppe_events_env["records"][0]
+    assert kept["issue_date"] == "2026-02-02"
+    assert kept["issue_history"][0]["issue_date"] == "2026-01-02"
 
 
 async def test_issue_needs_an_issue_date(ppe_events_env):

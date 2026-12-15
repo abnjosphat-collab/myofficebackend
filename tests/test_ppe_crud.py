@@ -51,6 +51,10 @@ class _FakeQuery:
         self._filters.append((col, val))
         return self
 
+    def is_(self, col, val):
+        self._filters.append((col, None))
+        return self
+
     def ilike(self, col, val):
         # The register stamp matches case-insensitively, verified exactly in Python; the fake emulates the composed result.
         self._filters.append((col, val, "ilike"))
@@ -284,6 +288,57 @@ async def test_create_happy_path(patch_supabase):
     assert result["status"] == "active"    # model default
     assert result["mine_section"] == "Mechanical"   # stamped from the register, never posted
     assert "created_at" in result
+
+
+async def test_reissue_folds_into_the_continuing_record(patch_supabase):
+    state = patch_supabase(ppe_records=[
+        {"id": 7, "employee_id": "E1", "employee_name": "J. Doe", "department": "Ops",
+         "ppe_type": "vest", "item_name": "Reflective vest", "size": "XXL",
+         "issue_date": "2026-10-28", "expiry_date": "2027-01-28", "status": "active",
+         "condition": "good", "notes": "", "issued_by": "Stores", "issue_history": []},
+    ])
+    record = PPEIssueCreate(
+        employee_name="J. Doe", employee_id="E1", ppe_type="vest",
+        item_name="Reflective vest", size="XXL", issue_date="2026-11-03", expiry_date="2027-02-03",
+        issued_by="Stores",
+    )
+    result = await create_ppe_record(record, current_user=_user())
+    assert result["id"] == 7
+    assert result["issue_date"] == "2026-11-03"
+    assert result["expiry_date"] == "2027-02-03"
+    assert len(state["ppe_records"]) == 1
+    assert len(result["issue_history"]) == 1
+    assert result["issue_history"][0]["issue_date"] == "2026-10-28"
+    assert result["issue_history"][0]["expiry_date"] == "2027-01-28"
+    assert result["issue_history"][0]["issued_by"] == "Stores"
+
+
+async def test_reissue_of_another_kind_creates_a_new_record(patch_supabase):
+    patch_supabase(ppe_records=[
+        {"id": 7, "employee_id": "E1", "employee_name": "J. Doe", "department": "Ops",
+         "ppe_type": "vest", "item_name": "Reflective vest", "size": "XXL",
+         "issue_date": "2026-10-28", "expiry_date": "2027-01-28", "status": "active", "issue_history": []},
+    ])
+    record = PPEIssueCreate(
+        employee_name="J. Doe", employee_id="E1", ppe_type="helmet",
+        item_name="Hard Hat", issue_date="2026-11-03",
+    )
+    result = await create_ppe_record(record, current_user=_user())
+    assert result["id"] != 7
+    assert result["issue_history"] == []
+
+
+async def test_renewal_by_edit_keeps_the_replaced_issue_in_history(patch_supabase):
+    patch_supabase(ppe_records=[
+        {"id": 7, "employee_id": "E1", "employee_name": "J. Doe", "department": "Ops",
+         "ppe_type": "vest", "item_name": "Reflective vest", "size": "XXL",
+         "issue_date": "2026-10-28", "expiry_date": "2027-01-28", "status": "active",
+         "condition": "good", "notes": "", "issued_by": "Stores", "issue_history": []},
+    ])
+    result = await update_ppe_record(7, PPEIssueUpdate(issue_date="2026-11-03"), current_user=_user())
+    assert result["issue_date"] == "2026-11-03"
+    assert len(result["issue_history"]) == 1
+    assert result["issue_history"][0]["issue_date"] == "2026-10-28"
 
 
 async def test_create_isoformats_expiry_date(patch_supabase):

@@ -47,6 +47,10 @@ class Q:
         self.filters.append((c, v))
         return self
 
+    def is_(self, c, v):
+        self.filters.append((c, None))
+        return self
+
     def ilike(self, c, v):
         self.filters.append((c, v))
         return self
