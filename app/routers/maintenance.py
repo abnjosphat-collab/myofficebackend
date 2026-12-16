@@ -620,7 +620,7 @@ def _is_mine_row(record: dict, identities: set) -> bool:
 
 
 # ==================== WORK ORDERS ENDPOINTS ====================
-@router.get("/work-orders", dependencies=[Depends(get_current_user)])
+@router.get("/work-orders")
 @shared_cached("work_orders", REGISTER_TTL)
 async def get_work_orders(
     status: Optional[str] = None,
@@ -823,7 +823,7 @@ async def create_work_order(work_order: WorkOrderCreate, current_user: dict = De
         logger.error(f"Error creating work order: {str(e)}")
         raise server_error(e, "Creating work order")
 
-@router.get("/work-orders/{work_order_id}", dependencies=[Depends(get_current_user)])
+@router.get("/work-orders/{work_order_id}")
 async def get_work_order(work_order_id: int, current_user: dict = Depends(get_current_user)):
     try:
         row = get_or_404(supabase, "work_orders", work_order_id, detail="Work order not found")
@@ -1143,7 +1143,7 @@ async def delete_work_order(work_order_id: int, current_user: dict = Depends(req
         logger.error(f"Error deleting work order: {str(e)}")
         raise server_error(e, "Deleting work order")
 
-@router.get("/work-orders/{work_order_id}/events", dependencies=[Depends(get_current_user)])
+@router.get("/work-orders/{work_order_id}/events")
 async def get_work_order_events(work_order_id: int, current_user: dict = Depends(get_current_user)):
     """The audit trail of one work order, newest first.
 
@@ -1166,7 +1166,7 @@ async def get_work_order_events(work_order_id: int, current_user: dict = Depends
         raise server_error(e, "Loading work order events")
 
 
-@router.get("/work-orders/{work_order_id}/comments", dependencies=[Depends(get_current_user)])
+@router.get("/work-orders/{work_order_id}/comments")
 async def get_work_order_comments(work_order_id: int, current_user: dict = Depends(get_current_user)):
     """Comments on a work order, oldest first (a conversation reads downwards)."""
     try:
@@ -1216,7 +1216,7 @@ async def add_work_order_comment(
         raise server_error(e, "Adding work order comment")
 
 
-@router.get("/work-orders/{work_order_id}/breakdown", dependencies=[Depends(get_current_user)])
+@router.get("/work-orders/{work_order_id}/breakdown")
 async def get_work_order_breakdown(work_order_id: int, current_user: dict = Depends(get_current_user)):
     """The breakdown linked to a work order, or null when there is none.
 
@@ -1277,7 +1277,7 @@ async def record_breakdown_for_work_order(work_order_id: int, current_user: dict
         raise server_error(e, "Recording breakdown")
 
 
-@router.get("/work-orders/allocated/{allocated_to}", dependencies=[Depends(get_current_user)])
+@router.get("/work-orders/allocated/{allocated_to}")
 async def get_work_orders_by_allocated(allocated_to: str, current_user: dict = Depends(get_current_user)):
     try:
         _q = apply_list_scope(supabase.table("work_orders").select("*").eq("allocated_to", allocated_to), current_user, "work_orders")
@@ -1465,7 +1465,7 @@ async def create_ppe_record(record: PPEIssueCreate, current_user: dict = Depends
         raise server_error(e, "Creating PPE record")
 
 # ==================== MAINTENANCE DASHBOARD STATS ====================
-@router.get("/dashboard/stats", dependencies=[Depends(get_current_user)])
+@router.get("/dashboard/stats")
 async def get_maintenance_dashboard_stats(current_user: dict = Depends(get_current_user)):
     """Combined stats for maintenance dashboard"""
     try:

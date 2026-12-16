@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Request, Depends
+from fastapi import APIRouter, HTTPException, Request, Depends, Response
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime, date
@@ -48,7 +48,7 @@ class RequisitionUpdate(BaseModel):
 
 # ============= HEALTH CHECK =============
 @router.get("/health")
-async def health_check():
+async def health_check(response: Response):
     try:
         supabase.table("requisitions").select("id").limit(1).execute()
         return {
@@ -61,6 +61,7 @@ async def health_check():
         logger.error(f"Requisitions health check failed: {e}")
         # Status only — the exception text stays in the server log, never in
         # the response.
+        response.status_code = 503
         return {
             "status": "unhealthy",
             "service": "requisitions",
@@ -135,8 +136,8 @@ async def create_requisition(requisition: RequisitionCreate, request: Request = 
         raise server_error(e, "Creating requisition")
 
 # ============= GET ALL (handles both / and no trailing slash) =============
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def get_requisitions(
     request: Request = None,
     status: Optional[str] = None,
@@ -174,7 +175,7 @@ async def get_requisitions(
         raise server_error(e, "Loading requisitions")
 
 # ============= GET SINGLE =============
-@router.get("/{requisition_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{requisition_id}")
 async def get_requisition(requisition_id: int, current_user: dict = Depends(get_current_user)):
     try:
         response = supabase.table("requisitions").select("*, requisition_items(*)").eq("id", requisition_id).execute()
@@ -264,7 +265,7 @@ async def delete_requisition(requisition_id: int, current_user: dict = Depends(r
         raise server_error(e, "Deleting requisition")
 
 # ============= DAILY TOTAL =============
-@router.get("/daily-total/{date}", dependencies=[Depends(get_current_user)])
+@router.get("/daily-total/{date}")
 async def get_daily_total(date: date, current_user: dict = Depends(get_current_user)):
     try:
         reqs_q = apply_list_scope(supabase.table("requisitions").select("id").eq("date", date.isoformat()), current_user, "requisitions")
@@ -280,7 +281,7 @@ async def get_daily_total(date: date, current_user: dict = Depends(get_current_u
         raise server_error(e, "Loading daily total")
 
 # ============= STATISTICS =============
-@router.get("/stats/summary", dependencies=[Depends(get_current_user)])
+@router.get("/stats/summary")
 async def get_stats(current_user: dict = Depends(get_current_user)):
     try:
         reqs_q = apply_list_scope(supabase.table("requisitions").select("id, status, section"), current_user, "requisitions")

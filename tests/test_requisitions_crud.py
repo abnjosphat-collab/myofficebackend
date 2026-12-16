@@ -254,7 +254,9 @@ async def test_delete_requisition_not_found_is_404(patch_supabase):
 
 async def test_health_check_healthy(patch_supabase):
     patch_supabase({"requisitions": [[{"id": 1}]]})
-    result = await health_check()
+    response = req_mod.Response()
+    result = await health_check(response)
+    assert response.status_code == 200
     assert result["status"] == "healthy"
     assert result["database"] == "connected"
 
@@ -264,7 +266,9 @@ async def test_health_check_unhealthy_on_db_error(monkeypatch):
         def table(self, _name):
             raise RuntimeError("db is down")
     monkeypatch.setattr(req_mod, "supabase", _RaisingSupabase())
-    result = await health_check()
+    response = req_mod.Response()
+    result = await health_check(response)
+    assert response.status_code == 503
     assert result["status"] == "unhealthy"
     assert result["database"] == "disconnected"
     assert "error" not in result  # status only, no exception text

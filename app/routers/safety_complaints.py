@@ -106,8 +106,8 @@ def map_row(row: dict) -> dict:
 
 # =============== ENDPOINTS ===============
 
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def list_complaints(
     search: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
@@ -157,7 +157,7 @@ async def list_complaints(
         raise server_error(e, "Loading complaints")
 
 
-@router.get("/{complaint_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{complaint_id}")
 async def get_complaint(complaint_id: str, current_user: dict = Depends(get_current_user)):
     try:
         result = supabase.table("safety_complaints").select("*").eq("id", complaint_id).single().execute()

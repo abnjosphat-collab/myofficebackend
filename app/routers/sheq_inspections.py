@@ -124,8 +124,8 @@ def map_db_finding_to_camel(db_finding: dict) -> dict:
 # =============== API ENDPOINTS ===============
 
 # GET all inspections
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def get_inspections(
     search: Optional[str] = Query(None, description="Search term"),
     section: Optional[str] = Query(None, description="Filter by section"),
@@ -191,7 +191,7 @@ async def get_inspections(
         raise server_error(e, "Loading inspections")
 
 # GET stats overview
-@router.get("/stats/overview", dependencies=[Depends(get_current_user)])
+@router.get("/stats/overview")
 async def get_inspection_stats(current_user: dict = Depends(get_current_user)):
     try:
         logger.info("Fetching inspection stats...")
@@ -275,7 +275,7 @@ async def get_inspection_stats(current_user: dict = Depends(get_current_user)):
         raise server_error(e, "Loading stats")
 
 # GET single inspection
-@router.get("/{inspection_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{inspection_id}")
 async def get_inspection(inspection_id: str, current_user: dict = Depends(get_current_user)):
     try:
         logger.info(f"Fetching inspection {inspection_id}")
@@ -554,7 +554,7 @@ async def delete_inspection(inspection_id: str, current_user: dict = Depends(req
         raise server_error(e, "Deleting inspection")
 
 # GET findings for an inspection
-@router.get("/{inspection_id}/findings", dependencies=[Depends(get_current_user)])
+@router.get("/{inspection_id}/findings")
 async def get_findings(inspection_id: str, current_user: dict = Depends(get_current_user)):
     try:
         logger.info(f"Fetching findings for inspection {inspection_id}")

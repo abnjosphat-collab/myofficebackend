@@ -109,8 +109,8 @@ def map_db_pachedu_to_camel(db_item: dict) -> dict:
 # =============== API ENDPOINTS ===============
 
 # GET all Pachedu reports
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def get_pachedu_reports(
     search: Optional[str] = Query(None, description="Search term"),
     section: Optional[str] = Query(None, description="Filter by section"),
@@ -159,12 +159,12 @@ async def get_pachedu_reports(
         raise server_error(e, "Loading reports")
 
 # GET unique departments for auto-complete
-@router.get("/suggestions/departments", dependencies=[Depends(get_current_user)])
+@router.get("/suggestions/departments")
 async def get_department_suggestions(search: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
     return await distinct_suggestions(supabase, "pachedu_reports", "dept", search, "department", current_user)
 
 # GET stats overview
-@router.get("/stats/overview", dependencies=[Depends(get_current_user)])
+@router.get("/stats/overview")
 async def get_pachedu_stats(current_user: dict = Depends(get_current_user)):
     try:
         logger.info("Fetching Pachedu stats...")
@@ -255,7 +255,7 @@ async def get_pachedu_stats(current_user: dict = Depends(get_current_user)):
         raise server_error(e, "Loading stats")
 
 # GET single report
-@router.get("/{report_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{report_id}")
 async def get_pachedu_report(report_id: str, current_user: dict = Depends(get_current_user)):
     try:
         logger.info(f"Fetching Pachedu report {report_id}")

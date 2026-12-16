@@ -24,7 +24,7 @@ class AvailRecordIn(BaseModel):
 
 # ─── Existing read endpoints ──────────────────────────────────────────────────
 
-@router.get("/availabilities", dependencies=[Depends(get_current_user)])
+@router.get("/availabilities")
 async def get_availabilities(current_user: dict = Depends(get_current_user)):
     """Get equipment list with their latest availability data merged in.
 
@@ -127,7 +127,7 @@ async def get_availability_stats(current_user: Optional[dict] = Depends(get_curr
         raise server_error(e, "Loading availability stats")
 
 
-@router.get("/availabilities/history/{equipment_id}", dependencies=[Depends(get_current_user)])
+@router.get("/availabilities/history/{equipment_id}")
 async def get_availability_history(equipment_id: int, days: int = 30, current_user: dict = Depends(get_current_user)):
     """Availability history for one piece of equipment."""
     try:
@@ -149,7 +149,7 @@ async def get_availability_history(equipment_id: int, days: int = 30, current_us
 
 # ─── CRUD for availability records ────────────────────────────────────────────
 
-@router.get("/availability-records", dependencies=[Depends(get_current_user)])
+@router.get("/availability-records")
 async def list_availability_records(
     equipment_id: Optional[int] = None,
     date_from:    Optional[str] = None,
@@ -176,7 +176,7 @@ async def list_availability_records(
         raise server_error(e, "Loading availability records")
 
 
-@router.get("/availability-records/from-breakdowns", dependencies=[Depends(get_current_user)])
+@router.get("/availability-records/from-breakdowns")
 async def availability_from_breakdowns(
     equipment_id: Optional[int] = None,
     date_from:    Optional[str] = None,

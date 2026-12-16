@@ -297,7 +297,7 @@ async def breakdowns_root():
         }
     }
 
-@router.get("/get-breakdowns", dependencies=[Depends(get_current_user)])
+@router.get("/get-breakdowns")
 @shared_cached("breakdowns", REGISTER_TTL)
 async def get_breakdowns(
     status: Optional[str] = Query(None),
@@ -452,7 +452,7 @@ async def create_breakdown(breakdown: BreakdownCreate, current_user: dict = Depe
         logger.error(f"Error creating breakdown: {e}")
         raise server_error(e, "Creating breakdown")
 
-@router.get("/{breakdown_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{breakdown_id}")
 async def get_breakdown(breakdown_id: str, current_user: dict = Depends(get_current_user)):
     """Get breakdown by ID"""
     db = check_supabase()
@@ -716,7 +716,7 @@ async def health_check():
             "database": "connection_failed"
         }
 
-@router.get("/analytics/heatmap", dependencies=[Depends(get_current_user)])
+@router.get("/analytics/heatmap")
 async def get_breakdown_heatmap(
     date_from: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
     date_to: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),

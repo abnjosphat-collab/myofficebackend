@@ -1,7 +1,7 @@
 """
 Spares Management Router - PostgreSQL/Supabase Version
 """
-from fastapi import APIRouter, HTTPException, Query, File, UploadFile, Depends, Request
+from fastapi import APIRouter, HTTPException, Query, File, UploadFile, Depends, Request, Response
 from app.shared_cache import REGISTER_TTL, shared_cached
 from app.rate_limit import limiter
 from pydantic import BaseModel, Field, validator
@@ -862,7 +862,7 @@ async def get_stats():
 
 # Health check endpoint
 @router.get("/health/check")
-async def spares_health_check():
+async def spares_health_check(response: Response):
     """Health check endpoint for spares router"""
     try:
         response = supabase.table("spares").select("id", count="exact").limit(1).execute()
@@ -878,6 +878,7 @@ async def spares_health_check():
         logger.error(f"Spares health check failed: {e}")
         # Status only — the exception text stays in the server log, never in
         # the response.
+        response.status_code = 503
         return {"status": "unhealthy", "service": "spares", "database": "disconnected"}
 
 # Export data endpoint

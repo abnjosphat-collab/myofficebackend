@@ -160,8 +160,8 @@ def _snapshot(sop_id: str, doc: dict, change_note: str, user: dict):
 
 # ── List ──────────────────────────────────────────────────────────────────────
 
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def list_sops(
     search: Optional[str] = None,
     department: Optional[str] = None,
@@ -204,7 +204,7 @@ async def list_archived_sops(current_user: dict = Depends(get_current_user)):
 
 # ── Get one (+ revision history) ─────────────────────────────────────────────
 
-@router.get("/{sop_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{sop_id}")
 async def get_sop(sop_id: str, current_user: dict = Depends(get_current_user)):
     doc = get_or_404(supabase, "sop_documents", sop_id, detail="SOP not found")
     assert_row_visible(current_user, "sop_documents", doc, detail="SOP not found")

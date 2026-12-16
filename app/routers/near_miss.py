@@ -72,8 +72,8 @@ def map_db_to_camel(db_item: dict) -> dict:
 # =============== API ENDPOINTS ===============
 
 # GET all near miss reports
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def get_reports(
     search: Optional[str] = Query(None, description="Search term"),
     section: Optional[str] = Query(None, description="Filter by section"),
@@ -123,7 +123,7 @@ async def get_reports(
         raise server_error(e, "Loading reports")
 
 # GET single report
-@router.get("/{report_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{report_id}")
 async def get_report(report_id: str, current_user: dict = Depends(get_current_user)):
     try:
         logger.info(f"Fetching near miss report {report_id}")
@@ -281,7 +281,7 @@ async def delete_report(report_id: str, current_user: dict = Depends(require_rol
         raise server_error(e, "Deleting report")
 
 # GET stats
-@router.get("/stats/overview", dependencies=[Depends(get_current_user)])
+@router.get("/stats/overview")
 async def get_stats(current_user: dict = Depends(get_current_user)):
     try:
         logger.info("Fetching near miss stats...")
