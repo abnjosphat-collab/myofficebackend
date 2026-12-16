@@ -108,7 +108,7 @@ async def health_check():
         }
 
 # GET reports endpoint - ONLY ONE GET "/" ENDPOINT
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("/")
 async def get_reports(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
@@ -221,7 +221,7 @@ async def create_report(report: DailyReportCreate, current_user: dict = Depends(
         raise server_error(e, "Creating report")
 
 # Stats endpoint
-@router.get("/stats/summary", dependencies=[Depends(get_current_user)])
+@router.get("/stats/summary")
 async def get_stats_summary(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
@@ -287,7 +287,7 @@ async def get_stats_summary(
         raise
 
 # Trends endpoints
-@router.get("/trends/plant-availability", dependencies=[Depends(get_current_user)])
+@router.get("/trends/plant-availability")
 async def get_plant_availability_trend(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
@@ -340,7 +340,7 @@ async def get_plant_availability_trend(
         logger.error(f"❌ Error in plant availability trend: {str(e)}")
         raise
 
-@router.get("/trends/equipment-performance", dependencies=[Depends(get_current_user)])
+@router.get("/trends/equipment-performance")
 async def get_equipment_performance_trend(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),

@@ -20,6 +20,7 @@ from fastapi import HTTPException
 
 import app.routers.spares as spares_mod
 from app.routers.spares import get_suggestions, get_stats, spares_health_check, export_spares
+from fastapi import Response
 
 
 class _Resp:
@@ -164,7 +165,9 @@ async def test_get_stats_db_failure_raises_500_instead_of_faking_success(patch_s
 
 async def test_health_check_healthy_path(patch_supabase):
     patch_supabase(data=[{"id": 1}])
-    result = await spares_health_check()
+    response = Response()
+    result = await spares_health_check(response)
+    assert response.status_code == 200
     assert result["status"] == "healthy"
     assert result["service"] == "spares"
     assert result["database"] == "connected"
@@ -173,7 +176,9 @@ async def test_health_check_healthy_path(patch_supabase):
 
 async def test_health_check_reports_unhealthy_on_db_error(patch_supabase):
     patch_supabase(raise_error=True)
-    result = await spares_health_check()
+    response = Response()
+    result = await spares_health_check(response)
+    assert response.status_code == 503
     assert result["status"] == "unhealthy"
     assert result["database"] == "disconnected"
     assert "error" not in result  # status only, no exception text

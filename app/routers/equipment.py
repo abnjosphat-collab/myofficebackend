@@ -143,8 +143,8 @@ def generate_equipment_id():
 
 # --- Routes ---
 
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 @shared_cached("equipment", REGISTER_TTL)
 @cached("equipment", ttl=60)
 async def get_equipment(current_user: dict = Depends(get_current_user)):
@@ -163,7 +163,7 @@ async def get_equipment(current_user: dict = Depends(get_current_user)):
         logger.error(f"Error fetching equipment: {str(e)}")
         raise server_error(e, "Loading equipment")
 
-@router.get("/{equipment_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{equipment_id}")
 async def get_equipment_item(equipment_id: int, current_user: dict = Depends(get_current_user)):
     """Retrieve a specific equipment item by ID."""
     try:

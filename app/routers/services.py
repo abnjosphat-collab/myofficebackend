@@ -106,8 +106,8 @@ def _serialize(data: dict) -> dict:
 
 # ── CRUD ───────────────────────────────────────────────────────────────────────
 
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def list_services(current_user: dict = Depends(get_current_user)):
     try:
         # Paged: PostgREST cuts a plain select at 1,000 rows, which would silently drop the oldest records.
@@ -286,7 +286,7 @@ async def update_service(service_id: str, body: ServiceIn, current_user: dict = 
         raise server_error(e, "Updating service")
 
 
-@router.get("/{service_id}/signatures", dependencies=[Depends(get_current_user)])
+@router.get("/{service_id}/signatures")
 async def get_stage_signatures(service_id: str, current_user: dict = Depends(get_current_user)):
     """The signature images of one record, as {stage: data URL}."""
     try:
@@ -342,7 +342,7 @@ async def delete_service(service_id: str, current_user: dict = Depends(require_r
 BUCKET = "service-attachments"
 
 
-@router.get("/{service_id}/attachments", dependencies=[Depends(get_current_user)])
+@router.get("/{service_id}/attachments")
 async def list_attachments(service_id: str, current_user: dict = Depends(get_current_user)):
     try:
         if viewer_scope(current_user) is not None:

@@ -89,7 +89,7 @@ router.routes[:] = [
 ]
 
 
-@router.patch("/{item_id}", dependencies=[Depends(get_current_user)])
+@router.patch("/{item_id}")
 async def update_job_card(item_id: str, data: JobCardUpdate, current_user: dict = Depends(get_current_user)):
     """The generic PATCH plus the optimistic-concurrency guard: a save from a
     stale copy is refused with the standard 409, exactly like overtime."""
@@ -114,7 +114,7 @@ async def update_job_card(item_id: str, data: JobCardUpdate, current_user: dict 
     return serialize_row(updated)
 
 
-@router.get("/{jc_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{jc_id}")
 async def get_job_card(jc_id: int, current_user: dict = Depends(get_current_user)):
     row = get_or_404(supabase, "job_cards", jc_id, detail="Job card not found")
     return assert_row_visible(current_user, "job_cards", row, detail="Job card not found")

@@ -112,8 +112,8 @@ def map_db_action_to_camel(db_item: dict) -> dict:
 # =============== API ENDPOINTS ===============
 
 # GET all work stoppage reports
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def get_reports(
     search: Optional[str] = Query(None, description="Search term"),
     section: Optional[str] = Query(None, description="Filter by section"),
@@ -176,17 +176,17 @@ async def get_reports(
         raise server_error(e, "Loading reports")
 
 # GET unique departments for auto-complete
-@router.get("/suggestions/departments", dependencies=[Depends(get_current_user)])
+@router.get("/suggestions/departments")
 async def get_department_suggestions(search: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
     return await distinct_suggestions(supabase, "work_stoppage_reports", "department", search, "department", current_user)
 
 # GET unique inspectors for auto-complete
-@router.get("/suggestions/inspectors", dependencies=[Depends(get_current_user)])
+@router.get("/suggestions/inspectors")
 async def get_inspector_suggestions(search: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
     return await distinct_suggestions(supabase, "work_stoppage_reports", "stoppage_by", search, "inspector", current_user)
 
 # GET single report
-@router.get("/{report_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{report_id}")
 async def get_report(report_id: str, current_user: dict = Depends(get_current_user)):
     try:
         logger.info(f"Fetching work stoppage report {report_id}")
@@ -444,7 +444,7 @@ async def delete_report(report_id: str, current_user: dict = Depends(require_rol
         raise server_error(e, "Deleting report")
 
 # GET stats
-@router.get("/stats/overview", dependencies=[Depends(get_current_user)])
+@router.get("/stats/overview")
 async def get_stats(current_user: dict = Depends(get_current_user)):
     try:
         logger.info("Fetching work stoppage stats...")

@@ -257,8 +257,8 @@ def map_db_action_to_camel(db_item: dict) -> dict:
 # =============== API ENDPOINTS ===============
 
 # GET all PTO reports
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def get_pto_reports(
     search: Optional[str] = Query(None, description="Search term"),
     section: Optional[str] = Query(None, description="Filter by section"),
@@ -322,12 +322,12 @@ async def get_pto_reports(
         raise server_error(e, "Loading reports")
 
 # GET unique observers for auto-complete
-@router.get("/suggestions/observers", dependencies=[Depends(get_current_user)])
+@router.get("/suggestions/observers")
 async def get_observer_suggestions(search: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
     return await distinct_suggestions(supabase, "pto_reports", "observer_name", search, "observer", current_user)
 
 # GET stats overview
-@router.get("/stats/overview", dependencies=[Depends(get_current_user)])
+@router.get("/stats/overview")
 async def get_pto_stats(current_user: dict = Depends(get_current_user)):
     try:
         logger.info("Fetching PTO stats...")
@@ -441,7 +441,7 @@ async def get_pto_stats(current_user: dict = Depends(get_current_user)):
         raise server_error(e, "Loading stats")
 
 # GET single report
-@router.get("/{report_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{report_id}")
 async def get_pto_report(report_id: str, current_user: dict = Depends(get_current_user)):
     try:
         logger.info(f"Fetching PTO report {report_id}")

@@ -48,7 +48,7 @@ router = CrudRouter(
 ).router
 
 
-@router.get("/{h_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{h_id}")
 async def get_handover(h_id: int, current_user: dict = Depends(get_current_user)):
     row = get_or_404(supabase, "shift_handovers", h_id, detail="Handover not found")
     return assert_row_visible(current_user, "shift_handovers", row, detail="Handover not found")

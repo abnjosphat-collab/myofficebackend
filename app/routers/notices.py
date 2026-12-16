@@ -158,7 +158,7 @@ async def upload_notice_attachment(file: UploadFile = File(...)):
 
 
 # GET single notice — no generic-base equivalent (CrudRouter has no get-by-id).
-@router.get("/{notice_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{notice_id}")
 async def get_notice(notice_id: str, current_user: dict = Depends(get_current_user)):
     try:
         row = get_or_404(supabase, "notices", notice_id, detail="Notice not found")
@@ -170,7 +170,7 @@ async def get_notice(notice_id: str, current_user: dict = Depends(get_current_us
 
 
 # GET statistics
-@router.get("/stats/summary", dependencies=[Depends(get_current_user)])
+@router.get("/stats/summary")
 async def get_stats(current_user: dict = Depends(get_current_user)):
     try:
         notices = await run_in_threadpool(lambda: fetch_all_pages(

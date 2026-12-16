@@ -52,8 +52,8 @@ class ComplianceUpdate(BaseModel):
     document_url: Optional[str] = None
     notes: Optional[str] = None
 
-@router.get("", dependencies=[Depends(get_current_user)])
-@router.get("/", dependencies=[Depends(get_current_user)])
+@router.get("")
+@router.get("/")
 async def get_compliance(status: Optional[str] = None, current_user: dict = Depends(get_current_user)):
     try:
         _q = apply_list_scope(supabase.table("compliance_register").select("*").order("expiry_date"), current_user, "compliance_register", supabase)
@@ -68,7 +68,7 @@ async def get_compliance(status: Optional[str] = None, current_user: dict = Depe
     except Exception as e:
         raise server_error(e, "Loading compliance")
 
-@router.get("/{c_id}", dependencies=[Depends(get_current_user)])
+@router.get("/{c_id}")
 async def get_compliance_item(c_id: int, current_user: dict = Depends(get_current_user)):
     item = get_or_404(supabase, "compliance_register", c_id, detail="Item not found")
     assert_row_visible(current_user, "compliance_register", item, supabase, detail="Item not found")
