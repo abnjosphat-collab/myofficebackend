@@ -581,6 +581,24 @@ def test_phone_zw_mobile_collapses_to_canonical():
     assert _employee(phone="077 897 3142").phone == "+263 77 8973 142"
 
 
+def test_phone_two_numbers_save_as_two_canonical_numbers():
+    # The reported failure: two +263 numbers joined with " / " must save as two numbers.
+    assert _employee(phone="+263 78 4130 394 / +263 71 6071 749").phone == \
+        "+263 78 4130 394 / +263 71 6071 749"
+    # Mixed local shapes canonicalise per number, joined the same way.
+    assert _employee(phone="0778973142 / 0712345678").phone == \
+        "+263 77 8973 142 / +263 71 2345 678"
+    assert _employee(phone="0778973142, +263712345678").phone == \
+        "+263 77 8973 142 / +263 71 2345 678"
+
+
+def test_phone_one_malformed_number_rejects_the_whole_field():
+    with pytest.raises(Exception):
+        _employee(phone="+263 78 4130 394 / not-a-number")
+    with pytest.raises(Exception):
+        _employee(phone="0778973142 / 07123456789")
+
+
 def test_phone_caps_are_enforced_never_truncated():
     # 9 ZW national digits max: a 10-digit 07… number is rejected, not cut.
     with pytest.raises(Exception):
