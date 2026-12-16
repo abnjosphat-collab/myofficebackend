@@ -880,6 +880,7 @@ class _TakeSupabase:
         self.cfgs = {
             "overtime": {"select_return": overtime_rows},
             "leaves": {"select_return": leaves_rows, "insert_return": [created_leave] if created_leave else []},
+            "employees": {"employee_return": [{"id": 42}]},
         }
 
     def table(self, name):
@@ -937,6 +938,17 @@ async def test_take_as_leave_rejects_anything_but_approved_lieu(monkeypatch, pat
             await take_as_leave(7, _take_input(), authorization="Bearer [REDACTED]", current_user=CURRENT_USER)
         assert exc.value.status_code == 422
         assert [c for c in fake.state["calls"] if c["op"] == "insert"] == []
+
+
+async def test_take_as_leave_refuses_a_number_not_on_the_register(monkeypatch, patch_auth):
+    patch_auth("manager")
+    fake = _TakeSupabase([_lieu_ot()], [], None)
+    fake.cfgs["employees"] = {"employee_return": []}
+    monkeypatch.setattr(overtime_mod, "supabase", fake)
+    with pytest.raises(HTTPException) as exc:
+        await take_as_leave(7, _take_input(), authorization="Bearer [REDACTED]", current_user=CURRENT_USER)
+    assert exc.value.status_code == 422
+    assert [c for c in fake.state["calls"] if c["op"] == "insert"] == []
 
 
 async def test_take_as_leave_rejects_a_backwards_range(monkeypatch, patch_auth):

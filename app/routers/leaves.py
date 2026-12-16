@@ -13,7 +13,7 @@ from app.errors import server_error
 from app.audit import decision_stamp, has_columns
 from app.concurrency import assert_unchanged, touch
 from app.scope import apply_list_scope, assert_row_visible, filter_rows, person_ids_for, row_visible, stamp_create, viewer_scope
-from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, overlapping_leave
+from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, employee_number_on_register, overlapping_leave
 import logging
 import traceback
 
@@ -134,6 +134,9 @@ async def create_leave(leave: LeaveCreate, current_user: dict = Depends(get_curr
         stamp_create(current_user, "leaves", {"employee_id": leave.employee_id},
                      supabase, person_ids_for(supabase, current_user))
     try:
+        # No leave for anyone outside the register: the number must be a proper employee number on it.
+        if not employee_number_on_register(supabase, leave.employee_id):
+            raise HTTPException(status_code=422, detail="This employee number is not on the employee register. Add the person in Employees first, with their employee number.")
         # The form only warns; this is the check that holds for a second laptop or a stale page.
         clash = overlapping_leave(supabase, leave.employee_id, leave.start_date, leave.end_date)
         if clash:
