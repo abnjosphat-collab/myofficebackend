@@ -319,29 +319,31 @@ def _history_snapshot(row: dict) -> dict:
     }
 
 
-def _continuing_record(person: dict, ppe_type: str, department: str) -> Optional[dict]:
+def _continuing_record(person: dict, ppe_type: str) -> Optional[dict]:
     """The person's one continuing record for this kind of PPE, or None when they hold none yet.
 
     A re-issue folds into this record (the issue it replaces moves into its issue_history)
-    instead of creating a second row nobody can tell apart. An active record wins over a
+    instead of creating a second row nobody can tell apart. Identity is the person + kind only:
+    department is a stamped copy that changes when someone moves, and a stored employee_db_id
+    can go stale when register rows are recreated — neither may split one person's holding into
+    two records. A match is the register row id OR the proper employee number (a legacy row
+    with no link, or a stale link, still matches by number). An active record wins over a
     closed one; archived records are frozen history and never fold.
     """
     candidates: list[dict] = []
     if person.get("id") is not None:
         candidates += rows(supabase.table("ppe_records").select("*")
-                           .eq("employee_db_id", person["id"]).eq("ppe_type", ppe_type)
-                           .eq("department", department).execute())
+                           .eq("employee_db_id", person["id"]).eq("ppe_type", ppe_type).execute())
     if person.get("employee_id"):
         candidates += rows(supabase.table("ppe_records").select("*")
-                           .eq("employee_id", person["employee_id"]).eq("ppe_type", ppe_type)
-                           .eq("department", department).is_("employee_db_id", "null").execute())
+                           .eq("employee_id", person["employee_id"]).eq("ppe_type", ppe_type).execute())
     def _mine(r: dict) -> bool:
         # Exact re-check in Python as well as in the query: only this person's record for this kind counts.
-        if str(r.get("ppe_type") or "") != ppe_type or str(r.get("department") or "") != department:
+        if str(r.get("ppe_type") or "") != ppe_type:
             return False
         if person.get("id") is not None and str(r.get("employee_db_id") or "") == str(person["id"]):
             return True
-        return bool(person.get("employee_id")) and r.get("employee_db_id") is None \
+        return bool(person.get("employee_id")) \
             and str(r.get("employee_id") or "") == str(person["employee_id"])
 
     live = [r for r in candidates if _mine(r) and str(r.get("status") or "active").strip().lower() != "archived"]
@@ -494,7 +496,7 @@ async def create_ppe_record(record: PPEIssueCreate, current_user: dict = Depends
 
         
 
-        continuing = _continuing_record(person, record.ppe_type, data_to_insert.get("department") or "")
+        continuing = _continuing_record(person, record.ppe_type)
 
         if continuing:
             # One continuing record per item: the new issue takes over the record and the issue
@@ -1442,7 +1444,7 @@ async def _event_issue(entry: PPEEventIn, actor: str, current_user: dict) -> dic
     if entry.size is not None:
         data["size"] = entry.size
     _set_one_size(data, entry.ppe_type)
-    continuing = _continuing_record(person, entry.ppe_type, dept)
+    continuing = _continuing_record(person, entry.ppe_type)
 
     if continuing:
         # Same continuing-record rule as a plain issue: fold in, keep the replaced issue as history.
