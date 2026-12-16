@@ -313,6 +313,46 @@ async def test_reissue_folds_into_the_continuing_record(patch_supabase):
     assert result["issue_history"][0]["issued_by"] == "Stores"
 
 
+async def test_reissue_folds_after_a_department_change(patch_supabase):
+    # The register now stamps "Ops"; the holding record still carries the old department.
+    # Department is a stamped copy, not identity — the re-issue must fold, not duplicate.
+    state = patch_supabase(ppe_records=[
+        {"id": 7, "employee_id": "E1", "employee_name": "J. Doe", "department": "Mining",
+         "ppe_type": "vest", "item_name": "Reflective vest", "size": "XXL",
+         "issue_date": "2026-10-28", "expiry_date": "2027-01-28", "status": "active",
+         "condition": "good", "notes": "", "issued_by": "Stores", "issue_history": []},
+    ])
+    record = PPEIssueCreate(
+        employee_name="J. Doe", employee_id="E1", ppe_type="vest",
+        item_name="Reflective vest", size="XXL", issue_date="2026-11-03", expiry_date="2027-02-03",
+        issued_by="Stores",
+    )
+    result = await create_ppe_record(record, current_user=_user())
+    assert result["id"] == 7
+    assert len(state["ppe_records"]) == 1
+    assert result["department"] == "Ops"
+    assert result["issue_history"][0]["issue_date"] == "2026-10-28"
+
+
+async def test_reissue_folds_when_the_stored_register_link_is_stale(patch_supabase):
+    # The holding record points at a recreated register row (db_id 999); the person is
+    # resolved by mine number. The number match must fold it, not duplicate it.
+    state = patch_supabase(ppe_records=[
+        {"id": 7, "employee_id": "E1", "employee_db_id": 999, "employee_name": "J. Doe", "department": "Ops",
+         "ppe_type": "rainsuit", "item_name": "Sinking suit", "size": "OSFA",
+         "issue_date": "2025-12-31", "expiry_date": "2026-06-30", "status": "active",
+         "condition": "good", "notes": "", "issued_by": "Stores", "issue_history": []},
+    ])
+    record = PPEIssueCreate(
+        employee_name="J. Doe", employee_id="E1", ppe_type="rainsuit",
+        item_name="Rain Suit", size="L", issue_date="2026-11-10", expiry_date="2027-05-10",
+    )
+    result = await create_ppe_record(record, current_user=_user())
+    assert result["id"] == 7
+    assert len(state["ppe_records"]) == 1
+    assert result["issue_history"][0]["item_name"] == "Sinking suit"
+
+
 async def test_reissue_of_another_kind_creates_a_new_record(patch_supabase):
     patch_supabase(ppe_records=[
         {"id": 7, "employee_id": "E1", "employee_name": "J. Doe", "department": "Ops",
