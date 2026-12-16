@@ -12,7 +12,7 @@ from app.audit import decision_stamp, has_columns
 from app.leave_conflicts import conflict_message as leave_conflict_message, overlapping_leave
 from app.concurrency import assert_unchanged, touch
 from app.db_helpers import get_or_404
-from app.scope import apply_list_scope, assert_row_visible, person_ids_for, row_visible, stamp_create, viewer_scope
+from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, person_ids_for, row_visible, stamp_create, viewer_scope
 from app.serialization import encode_json_fields, decode_json_fields
 from app.errors import server_error
 import logging
@@ -702,6 +702,8 @@ def _take_as_leave(overtime_id: int, body: TakeAsLeaveInput, current_user: dict)
             return {"created": False, "leave": existing[0]}
         if not ot.get("employee_id"):
             raise HTTPException(422, detail="Add the employee’s mine number in Personnel before recording leave in lieu.")
+        if not employee_number_on_register(supabase, ot.get("employee_id")):
+            raise HTTPException(422, detail="This employee number is not on the employee register. Add the person in Employees first, with their employee number.")
         # The lieu leave is real leave: it must not land on days the person already has leave.
         leave_clash = overlapping_leave(supabase, ot.get("employee_id"), body.start_date, body.end_date)
         if leave_clash:

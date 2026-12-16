@@ -52,8 +52,8 @@ class Resp:
 
 
 class Q:
-    def __init__(self, fake):
-        self.fake, self.op, self.payload, self.filters = fake, "select", None, []
+    def __init__(self, fake, table="leaves"):
+        self.fake, self.op, self.payload, self.filters, self.table = fake, "select", None, [], table
 
     def select(self, *a, **k):
         self.cols = a[0] if a else "*"
@@ -92,6 +92,8 @@ class Q:
 
     def execute(self):
         self.fake.calls.append((self.op, self.payload, list(self.filters)))
+        if self.table == "employees":
+            return Resp([{"id": 1}] if self.fake.registered else [])
         if self.op == "insert":
             return Resp([{"id": 99, **self.payload}])
         if self.op == "update":
@@ -108,12 +110,13 @@ class Q:
 
 
 class Fake:
-    def __init__(self, others=None, existing=None, has_decision_columns=True):
+    def __init__(self, others=None, existing=None, has_decision_columns=True, registered=True):
         self.others, self.existing, self.has_decision_columns, self.calls = others or [], existing or [], has_decision_columns, []
+        self.registered = registered
 
     def table(self, name):
-        assert name == "leaves"
-        return Q(self)
+        assert name in ("leaves", "employees")
+        return Q(self, name)
 
     def updates(self):
         return [c for c in self.calls if c[0] == "update"]
@@ -154,10 +157,18 @@ async def test_creating_a_leave_on_other_days_is_saved(fake):
     assert len([c for c in f.calls if c[0] == "insert"]) == 1
 
 
+async def test_creating_a_leave_for_a_number_not_on_the_register_is_refused(fake):
+    f = fake(registered=False)
+    with pytest.raises(HTTPException) as exc:
+        await create_leave(_leave(), current_user=USER)
+    assert exc.value.status_code == 422 and "not on the employee register" in exc.value.detail
+    assert [c for c in f.calls if c[0] == "insert"] == []
+
+
 async def test_the_overlap_lookup_is_for_this_person_and_these_dates(fake):
     f = fake()
     await create_leave(_leave(), current_user=USER)
-    lookup = next(c for c in f.calls if c[0] == "select")
+    lookup = next(c for c in f.calls if c[0] == "select" and any(flt[0] == "start_date" for flt in c[2]))
     assert ("employee_id", "PM486") in lookup[2] and ("start_date", "lte", "2026-03-12") in lookup[2] and ("end_date", "gte", "2026-03-10") in lookup[2]
 
 

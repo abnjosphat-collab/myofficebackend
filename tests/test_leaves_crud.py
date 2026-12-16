@@ -127,6 +127,7 @@ def _leave_create_payload(**overrides):
 async def test_create_leave_computes_total_days_and_defaults_pending_status(patch_supabase):
     state = patch_supabase({
         "leaves": {"insert_return": [{"id": 1, "employee_id": "E1", "status": "pending", "total_days": 3}]},
+        "employees": {"select_return": [{"id": 42}]},
     })
     result = await create_leave(_leave_create_payload(), current_user={"user_id": "u1"})
     assert result["status"] == "pending"
@@ -140,10 +141,32 @@ async def test_create_leave_computes_total_days_and_defaults_pending_status(patc
 
 
 async def test_create_leave_raises_500_when_insert_returns_nothing(patch_supabase):
-    patch_supabase({"leaves": {"insert_return": []}})
+    patch_supabase({"leaves": {"insert_return": []}, "employees": {"select_return": [{"id": 42}]}})
     with pytest.raises(HTTPException) as exc_info:
         await create_leave(_leave_create_payload(), current_user={"user_id": "u1"})
     assert exc_info.value.status_code == 500
+
+
+async def test_create_leave_refuses_a_number_not_on_the_register(patch_supabase):
+    state = patch_supabase({
+        "leaves": {"insert_return": [{"id": 1}]},
+        "employees": {"select_return": []},
+    })
+    with pytest.raises(HTTPException) as exc_info:
+        await create_leave(_leave_create_payload(), current_user={"user_id": "u1"})
+    assert exc_info.value.status_code == 422
+    assert [c for c in state["calls"] if c["op"] == "insert"] == []
+
+
+async def test_create_leave_refuses_a_blank_number(patch_supabase):
+    state = patch_supabase({
+        "leaves": {"insert_return": [{"id": 1}]},
+        "employees": {"select_return": [{"id": 42}]},
+    })
+    with pytest.raises(HTTPException) as exc_info:
+        await create_leave(_leave_create_payload(employee_id="  "), current_user={"user_id": "u1"})
+    assert exc_info.value.status_code == 422
+    assert [c for c in state["calls"] if c["op"] == "insert"] == []
 
 
 def test_leave_create_rejects_end_date_before_start_date():
@@ -442,6 +465,7 @@ async def test_delete_leave_404_when_missing(patch_supabase):
 async def test_create_leave_carries_the_overtime_link_when_sent(patch_supabase):
     state = patch_supabase({
         "leaves": {"insert_return": [{"id": 9, "overtime_id": 7, "status": "approved"}]},
+        "employees": {"select_return": [{"id": 42}]},
     })
     result = await create_leave(_leave_create_payload(overtime_id=7), current_user={"user_id": "u1"})
     assert result["overtime_id"] == 7
@@ -452,6 +476,7 @@ async def test_create_leave_carries_the_overtime_link_when_sent(patch_supabase):
 async def test_create_leave_omits_the_link_when_not_sent(patch_supabase):
     state = patch_supabase({
         "leaves": {"insert_return": [{"id": 9, "status": "pending"}]},
+        "employees": {"select_return": [{"id": 42}]},
     })
     await create_leave(_leave_create_payload(), current_user={"user_id": "u1"})
     inserts = [c for c in state["calls"] if c["op"] == "insert"]
