@@ -78,6 +78,27 @@ def _canonical_single_phone(number: str) -> str:
     )
 
 
+#: Separators between several numbers in one phone field — mirrors the frontend
+#: splitter (lib/phone.ts splitPhoneNumbers): "/", ";", ",", "or"/"and", "·".
+_PHONE_SPLIT_RE = re.compile(r"[/;,]|\s+(?:or|and)\s+|(?<=\d)\s*[·�]\s*(?=\+?\d)", re.IGNORECASE)
+
+
+def _canonical_phone_field(text: str) -> str:
+    """Canonical form of a whole phone field: every number canonicalised on its own
+    (see :func:`_canonical_single_phone`), joined with " / " — the storage shape the
+    frontend renders as one dialable link per number. One malformed part rejects the
+    whole field, naming that part; nothing is dropped or merged silently.
+    """
+    parts = [part.strip() for part in _PHONE_SPLIT_RE.split(text)]
+    parts = [" ".join(part.split()) for part in parts if part.strip()]
+    if not parts:
+        raise PhoneError(
+            f"'{text.strip()}' is not a valid phone number "
+            f"(Zimbabwe mobile example: {PHONE_EXAMPLE})."
+        )
+    return " / ".join(_canonical_single_phone(part) for part in parts)
+
+
 def _normalize_name_part(match: "re.Match[str]") -> str:
     """Normalise one whitespace/hyphen/apostrophe-separated part.
 
@@ -209,14 +230,16 @@ class Employee(BaseModel):
 
     @validator('phone')
     def clean_phone(cls, v):
-        # Optional; a filled number is canonicalised (ZW mobiles collapse to
+        # Optional; filled numbers are canonicalised (ZW mobiles collapse to
         # +263 XX XXXX XXX) and over-long input is rejected, never truncated.
+        # Several numbers in one field (" / "-joined) each canonicalise on their
+        # own and stay joined — two numbers per person save as two numbers.
         if v is None:
             return None
         text = v.strip() if isinstance(v, str) else v
         if not text:
             return None
-        return _canonical_single_phone(text)
+        return _canonical_phone_field(text)
 
     @validator('email')
     def clean_email(cls, v):
