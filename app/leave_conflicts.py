@@ -62,20 +62,6 @@ def overlapping_leave(client: Any, employee_id: Optional[str], start: object, en
     return find_conflict(response.data or [], start, end, ignore_id)
 
 
-def employee_number_on_register(client: Any, employee_id: Optional[str]) -> bool:
-    """True when the number is a proper employee (mine) number on the Employees register.
-
-    A leave is only ever entered for someone on the register, under their proper number: a blank
-    number, or one no register row carries, is not a person the leave can belong to. Register row
-    ids are never accepted here — they are not employee numbers and must never be stored as one.
-    """
-    number = str(employee_id or '').strip()
-    if not number or set(number) == {'.'}:
-        return False
-    response = client.table("employees").select("id").eq("employee_id", number).limit(1).execute()
-    return bool(response.data)
-
-
 def conflict_message(row: dict) -> str:
     """The sentence the person sees, naming the leave that is in the way."""
     who = str(row.get("employee_name") or "This person").strip()

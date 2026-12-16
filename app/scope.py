@@ -271,6 +271,22 @@ def scope_person_ids_for(db: Any, scope: dict) -> dict[str, set]:
     return {"register": register, "db": db_ids, "names": names}
 
 
+def employee_number_on_register(db: Any, employee_id: Optional[str]) -> bool:
+    """True when the number is a proper employee (mine) number on the Employees register.
+
+    A leave is only ever entered for someone on the register, under their proper number: a blank
+    number, or one no register row carries, is not a person the leave can belong to. Register row
+    ids are never accepted here — they are not employee numbers and must never be stored as one.
+    Callers stamp/assert scope first (stamp_create / assert_row_visible), so for a scoped viewer
+    an out-of-scope number is already refused before this existence check runs.
+    """
+    number = str(employee_id or '').strip()
+    if not number or set(number) == {'.'}:
+        return False
+    response = db.table("employees").select("id").eq("employee_id", number).limit(1).execute()
+    return bool(response.data)
+
+
 def person_ids_for(db: Any, user: Optional[dict]) -> Optional[dict]:
     """scope_person_ids_for() for a scoped viewer, else None (every helper
     short-circuits on None). Routers call this once per request."""

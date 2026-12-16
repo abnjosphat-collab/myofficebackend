@@ -12,8 +12,8 @@ from app.leave_days import calculate_total_days
 from app.errors import server_error
 from app.audit import decision_stamp, has_columns
 from app.concurrency import assert_unchanged, touch
-from app.scope import apply_list_scope, assert_row_visible, filter_rows, person_ids_for, row_visible, stamp_create, viewer_scope
-from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, employee_number_on_register, overlapping_leave
+from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, filter_rows, person_ids_for, row_visible, stamp_create, viewer_scope
+from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, overlapping_leave
 import logging
 import traceback
 

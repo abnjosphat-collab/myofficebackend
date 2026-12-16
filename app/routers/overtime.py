@@ -9,10 +9,10 @@ from app.auth import get_current_user, require_role, require_role_if_status_in
 from app.clock import now_harare
 from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, future_time_message, neighbour_dates
 from app.audit import decision_stamp, has_columns
-from app.leave_conflicts import conflict_message as leave_conflict_message, employee_number_on_register, overlapping_leave
+from app.leave_conflicts import conflict_message as leave_conflict_message, overlapping_leave
 from app.concurrency import assert_unchanged, touch
 from app.db_helpers import get_or_404
-from app.scope import apply_list_scope, assert_row_visible, person_ids_for, row_visible, stamp_create, viewer_scope
+from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, person_ids_for, row_visible, stamp_create, viewer_scope
 from app.serialization import encode_json_fields, decode_json_fields
 from app.errors import server_error
 import logging
