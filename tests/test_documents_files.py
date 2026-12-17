@@ -78,6 +78,14 @@ def test_the_served_type_follows_the_extension_not_the_browsers_claim(client, db
     assert rows(db)[0]["mime_type"] == "text/plain"
 
 
+def test_an_svg_is_stored_inert_so_it_cannot_run_as_a_page(client, db):
+    # Served from a public bucket as image/svg+xml, an SVG runs its embedded script in a colleague's
+    # browser; stored as octet-stream it downloads instead of executing (the uploads.py rule).
+    r = upload(client, b"<svg onload=alert(1)></svg>", "x.svg", content_type="image/svg+xml")
+    assert r.status_code == 200, r.text
+    assert next(iter(db.files.values()))["options"]["content-type"] == "application/octet-stream"
+
+
 def test_a_file_can_be_left_unfiled(client, db):
     body = upload(client, b"x", "loose.txt").json()
     assert body["folder_ref"] is None and body["folder_path"] == "" and next(iter(db.files)).startswith("unfiled/")
@@ -453,6 +461,17 @@ def test_old_files_are_read_a_few_at_a_time_and_marked_done_even_when_unreadable
     assert next(d for d in rows(db) if d["id"] == U(22))["content_text"] == ""  # unreadable, but not retried forever
     assert client.post("/api/documents/reindex", params={"limit": 2}).json() == {"processed": 1, "remaining": 0}
     assert client.post("/api/documents/reindex").json() == {"processed": 0, "remaining": 0}
+
+
+def test_a_file_whose_reading_fails_is_not_marked_indexed(client, db):
+    # Storage down (the bytes are not there to read): the row stays unindexed for the next call
+    # instead of being stamped done and hidden from search-inside forever.
+    db.tables["documents"] += [doc(U(24), "Gone.txt", ext="txt", storage_path="old/missing.txt", text_indexed_at=None, file_size=100)]
+    result = client.post("/api/documents/reindex", params={"limit": 5}).json()
+    assert result["processed"] == 1
+    assert next(d for d in rows(db) if d["id"] == U(24))["text_indexed_at"] is None
+    # The next call tries it again instead of believing it is done.
+    assert client.post("/api/documents/reindex", params={"limit": 5}).json()["processed"] == 1
 
 
 def test_reindexing_is_for_managers(monkeypatch, db):
