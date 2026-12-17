@@ -39,7 +39,7 @@ from app.errors import server_error
 from app.office_convert import RENDITIONABLE_EXTS, convert_office_to_pdf, renderer_fingerprint
 from app.scope import assert_row_visible, row_visible, scope_subtree_ids, viewer_scope, scope_value
 from app.supabase_client import supabase
-from app.uploads import read_and_validate_upload
+from app.uploads import read_and_validate_upload, storage_content_type
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -269,7 +269,7 @@ async def upload_document(
     storage_path = f"{folder_ref or 'unfiled'}/{uuid_module.uuid4()}.{ext}"
 
     try:
-        supabase.storage.from_(BUCKET).upload(storage_path, content, {"content-type": content_type_for(original_name)})
+        supabase.storage.from_(BUCKET).upload(storage_path, content, {"content-type": storage_content_type(original_name)})
     except Exception as e:
         raise server_error(e, "Storing the file")
     try:
@@ -803,7 +803,9 @@ async def document_content(
 @router.post("/reindex")
 async def reindex_documents(limit: int = Query(5, ge=1, le=20), current_user: dict = Depends(require_role("manager"))):
     """Read the text of a few files that have not been read yet, so they can be found by what they say. The page calls this
-    until `remaining` is 0. A file that cannot be read is marked done anyway and found by its name and details."""
+    until `remaining` is 0. A file whose reading fails (storage down, damaged bytes) is left unmarked for the next call —
+    stamping it done would hide it from search-inside forever; a file that reads cleanly but yields no words (a scanned
+    page, an old format) is marked done and found by its name and details."""
     require_upgrade(supabase)
     if viewer_scope(current_user) is not None:
         raise HTTPException(status_code=403, detail="Reindexing is not available to section-limited accounts.")
@@ -812,13 +814,16 @@ async def reindex_documents(limit: int = Query(5, ge=1, le=20), current_user: di
         processed = 0
         for doc in response_rows(pending):
             text = ""
+            read_ok = True
             if doc.get("storage_path") and int(doc.get("file_size") or 0) <= MAX_EXTRACT_BYTES:
                 try:
                     data = await run_in_threadpool(lambda p=doc["storage_path"]: supabase.storage.from_(BUCKET).download(p))
                     text = await run_in_threadpool(extract_text, data, str(doc.get("ext") or ""))
                 except Exception as e:
+                    read_ok = False
                     logger.warning("Could not read %s for indexing: %s", doc["id"], e)
-            supabase.table("documents").update({"content_text": text, "text_indexed_at": _now()}).eq("id", doc["id"]).execute()
+            if read_ok:
+                supabase.table("documents").update({"content_text": text, "text_indexed_at": _now()}).eq("id", doc["id"]).execute()
             processed += 1
         total = pending.count if isinstance(pending.count, int) else processed
         return {"processed": processed, "remaining": max(total - processed, 0)}
