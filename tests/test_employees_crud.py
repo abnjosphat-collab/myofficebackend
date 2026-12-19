@@ -511,7 +511,9 @@ async def test_a_rename_and_a_name_change_follow_together(patch_supabase):
     renamed = [c for c in follow if "employee_name" in c["payload"]]
     assert [c["table"] for c in renamed] == ["overtime", "leaves", "ppe_records"]
     assert all(c["payload"]["employee_name"] == "John Doe-Smith" for c in renamed)
-    assert all(("eq", "employee_id", "NEW_ID") in c["filters"] for c in renamed)
+    # Copies follow the OLD identity first (rows still sit under OLD_ID), then
+    # the id re-point moves them (owner, 19 Dec 2026).
+    assert all(("eq", "employee_id", "OLD_ID") in c["filters"] for c in renamed)
 
 
 async def test_whitespace_only_edits_follow_nothing(patch_supabase):
@@ -629,27 +631,50 @@ async def test_create_with_blank_employee_id_stores_null(patch_supabase):
 async def test_update_without_a_mine_number_preserves_storage_value(patch_supabase, stored_id):
     existing = {"id": 5, "employee_id": stored_id, "first_name": "John", "last_name": "Doe",
                 "designation": "Technician", "department": None, "section": None}
-    calls = patch_supabase([[existing], [{**existing, "designation": "Fitter"}]])
+    calls = patch_supabase([[existing], [{**existing, "designation": "Fitter"}], [], [], []])
 
     result = await update_employee(5, _employee(employee_id="", designation="Fitter"),
                                    current_user={"user_id": "u1"})
 
     assert result["employee_id"] == ""
     assert result["designation"] == "Fitter"
-    assert [c["op"] for c in calls] == ["select", "update"]
+    assert [c["op"] for c in calls] == ["select", "update", "update", "update", "update"]
+    # The stored blank/NULL mine number is untouched by an unrelated edit...
     assert "employee_id" not in calls[1]["payload"]
+    # ...while the designation copy follows this person's same-name blank rows
+    # (owner, 19 Dec 2026), never keyed by the shared blank id alone.
+    follows = calls[2:]
+    assert {c["table"] for c in follows} == {"overtime", "leaves", "ppe_records"}
+    for call in follows:
+        assert call["payload"].get("position") == "Fitter"
+        assert ("eq", "employee_name", "John Doe") in call["filters"]
 
 
-async def test_update_clearing_an_issued_id_is_422(patch_supabase):
+async def test_update_clearing_an_issued_id_stores_null_and_repoints_history(patch_supabase):
+    # Owner, 19 Dec 2026: a dummy mine number can be removed from the form. The
+    # employee row stores NULL and each history table re-points by the OLD
+    # number (leaves '' because its column is NOT NULL, overtime/PPE NULL).
+    existing = {"id": 5, "employee_id": "C1165", "first_name": "John", "last_name": "Doe",
+                "designation": "Technician", "department": None, "section": None}
     calls = patch_supabase([
-        [{"id": 5, "employee_id": "C1165", "first_name": "John", "last_name": "Doe",
-          "designation": "Technician", "department": None, "section": None}],
+        [existing],
+        [{**existing, "employee_id": None}],
+        [], [], [],
     ])
-    with pytest.raises(HTTPException) as exc:
-        await update_employee(5, _employee(employee_id=""), current_user={"user_id": "u1"})
-    assert exc.value.status_code == 422
-    assert "C1165" in exc.value.detail
-    assert [c["op"] for c in calls] == ["select"]
+    result = await update_employee(5, _employee(employee_id=""), current_user={"user_id": "u1"})
+    assert result["employee_id"] == ""
+
+    emp_update = [c for c in calls if c["table"] == "employees" and c["op"] == "update"]
+    assert len(emp_update) == 1
+    assert emp_update[0]["payload"]["employee_id"] is None
+
+    repoints = {c["table"]: c for c in calls if c["op"] == "update" and c["table"] != "employees"}
+    assert set(repoints) == {"overtime", "leaves", "ppe_records"}
+    assert repoints["overtime"]["payload"] == {"employee_id": None}
+    assert repoints["ppe_records"]["payload"] == {"employee_id": None}
+    assert repoints["leaves"]["payload"] == {"employee_id": ""}
+    for call in repoints.values():
+        assert ("eq", "employee_id", "C1165") in call["filters"]
 
 
 async def test_update_issuing_an_id_to_a_blank_record_repoints_nothing(patch_supabase):
@@ -666,14 +691,23 @@ async def test_update_issuing_an_id_to_a_blank_record_repoints_nothing(patch_sup
     assert [c["table"] for c in calls if c["op"] == "update"] == ["employees"]
 
 
-async def test_update_blank_to_blank_name_change_follows_nothing(patch_supabase):
+async def test_update_blank_to_blank_name_change_follows_same_name_blank_rows(patch_supabase):
+    # A numberless person's copied name follows their same-name blank rows, so
+    # a rename cannot strand their history under the old name (owner, 19 Dec
+    # 2026). Rows of OTHER numberless people carry different names and stay put.
     calls = patch_supabase([
         [{"id": 5, "employee_id": "", "first_name": "John", "last_name": "Doe",
           "designation": "Technician", "department": None, "section": None}],
         [{"id": 5, "employee_id": ""}],
+        [], [], [],
     ])
     await update_employee(5, _employee(employee_id="", first_name="Jonathan"), current_user={"user_id": "u1"})
-    assert [c for c in calls if c["table"] != "employees"] == []
+    follows = [c for c in calls if c["table"] != "employees"]
+    assert {c["table"] for c in follows} == {"overtime", "leaves", "ppe_records"}
+    for call in follows:
+        assert call["payload"].get("employee_name") == "Jonathan Doe"
+        assert ("eq", "employee_name", "John Doe") in call["filters"]
+        assert ("or_", "employee_id.is.null,employee_id.eq.") in call["filters"]
 
 
 async def test_issuing_first_number_updates_linked_overtime_by_personnel_id(patch_supabase, monkeypatch):
