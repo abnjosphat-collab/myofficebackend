@@ -150,8 +150,9 @@ class Employee(BaseModel):
     has none until it is issued (usually the start of the following month).
     An omitted mine number is represented as '' in the API and stored as NULL
     for new employees, so unissued numbers do not collide. Clearing an issued
-    employee_id is rejected (422):
-    overtime, leave and PPE history is linked by that id text.
+    employee_id (a dummy number being removed) re-points overtime, leave and
+    PPE history to blank instead of rejecting: the rows keep their copied
+    name, and register matching falls back to it (owner, 19 Dec 2026).
     The immutable database primary key is the integer `id` returned
     in API responses — the frontend uses that for all update/delete calls.
     """
@@ -317,16 +318,19 @@ _RECORDS_BY_EMPLOYEE_ID = ("overtime", "leaves", "ppe_records")
 
 
 def _follow_changed_employee(old: dict, new: dict) -> None:
-    """Carry a personnel edit into the copies overtime, leaves and PPE keep beside the id: a new number re-points the
-    rows, and a changed name, designation, department or section rewrites that table's copied columns under the (new)
-    number. Values compare stripped (a whitespace tidy-up alone follows nothing) but write exactly as stored.
-    Blank ids never re-point: rows keyed by '' cannot be attributed to one
-    person, so an id issued later does not adopt them (and a cleared id is
-    rejected with 422 before this runs)."""
-    old_id, new_id = old.get("employee_id"), new.get("employee_id")
-    if new_id != old_id and old_id and new_id:
-        for table in _RECORDS_BY_EMPLOYEE_ID:
-            supabase.table(table).update({"employee_id": new_id}).eq("employee_id", old_id).execute()
+    """Carry a personnel edit into the copies overtime, leaves and PPE keep beside the id: a changed
+    name, designation, department or section rewrites that table's copied columns, and a changed
+    number re-points the rows. Values compare stripped (a whitespace tidy-up alone follows nothing)
+    but write exactly as stored. Copies follow the OLD identity first, then the id text itself is
+    re-pointed. Blank-number handling (owner, 19 Dec 2026): clearing an issued number re-points its
+    history to blank by the old number (leaves '', overtime/PPE NULL) — attribution is certain
+    because the old number named one person. Issuing a first number does not adopt blank rows by
+    name in the database (other numberless people's rows share the blank key); frontend register
+    matching carries those rows by name, and overtime rows linked by personnel id do adopt the
+    number. For a numberless person, copies follow same-name blank rows (overtime by personnel id
+    when that column exists)."""
+    old_id = old.get("employee_id") or ''
+    new_id = new.get("employee_id") or ''
     old_name = " ".join(f"{old.get('first_name') or ''} {old.get('last_name') or ''}".split())
     new_name = " ".join(f"{new.get('first_name') or ''} {new.get('last_name') or ''}".split())
     copies: dict = {"overtime": {}, "leaves": {}, "ppe_records": {}}
@@ -341,17 +345,36 @@ def _follow_changed_employee(old: dict, new: dict) -> None:
         copies["ppe_records"]["department"] = new.get("department")
     if (new.get("section") or "").strip() != (old.get("section") or "").strip():
         copies["ppe_records"]["mine_section"] = new.get("section")
-    numberless_link = dict(copies["overtime"])
-    if new_id and new_id != old_id:
-        numberless_link["employee_id"] = new_id
-    if not old_id and numberless_link and old.get("id") is not None and has_columns(supabase, "overtime", ("employee_db_id",)):
-        supabase.table("overtime").update(numberless_link).eq("employee_db_id", old["id"]).execute()
 
+    overtime_db_linkable = (
+        not old_id and old.get("id") is not None
+        and has_columns(supabase, "overtime", ("employee_db_id",))
+    )
+    # 1) Copied columns follow the identity the rows currently sit under.
     for table, payload in copies.items():
-        # Copies are keyed by employee_id text: with a blank new id there is
-        # no single person to attribute them to, so nothing follows.
-        if payload and new_id:
-            supabase.table(table).update(payload).eq("employee_id", new_id).execute()
+        if old_id:
+            if payload:
+                supabase.table(table).update(payload).eq("employee_id", old_id).execute()
+        elif table == "overtime" and overtime_db_linkable:
+            link = dict(payload)
+            if new_id:
+                link["employee_id"] = new_id
+            if link:
+                supabase.table("overtime").update(link).eq("employee_db_id", old["id"]).execute()
+        elif payload and old_name:
+            supabase.table(table).update(payload).eq("employee_name", old_name) \
+                .or_("employee_id.is.null,employee_id.eq.").execute()
+
+    # 2) Re-point the id text itself. Clearing (issued -> blank) lands on each
+    #    table's blank representation: leaves.employee_id is NOT NULL, hence ''.
+    if old_id and new_id != old_id:
+        if new_id:
+            for table in _RECORDS_BY_EMPLOYEE_ID:
+                supabase.table(table).update({"employee_id": new_id}).eq("employee_id", old_id).execute()
+        else:
+            for table in _RECORDS_BY_EMPLOYEE_ID:
+                blank = '' if table == "leaves" else None
+                supabase.table(table).update({"employee_id": blank}).eq("employee_id", old_id).execute()
 
 
 def _records_that_use(employee_id: str, db_id: Optional[int] = None) -> list:
@@ -390,8 +413,14 @@ def _prepare_employee_write(data: dict, existing: Optional[dict] = None) -> dict
         if existing is None:
             # PostgreSQL permits multiple NULLs under the mine-number unique indexes.
             out['employee_id'] = None
+        elif existing.get('employee_id'):
+            # Deliberate clear of an issued number (the form sends '' only when the
+            # field was emptied): store NULL; history re-pointing follows in
+            # _follow_changed_employee.
+            out['employee_id'] = None
         else:
-            # Leave historical blank strings and NULLs alone during unrelated edits.
+            # Already numberless: leave historical blank strings and NULLs alone
+            # during unrelated edits.
             out.pop('employee_id')
     new_archived = bool(out.get('archived', False))
     old_archived = bool((existing or {}).get('archived', False))
@@ -750,14 +779,9 @@ async def update_employee(id: int, updated: Employee, current_user: dict = Depen
         old_emp_id = existing.get('employee_id') or ''
         new_emp_id = updated.employee_id or ''
 
-        # Clearing an issued id is rejected (422): overtime, leave and PPE
-        # history is linked by that id text, and a blank cannot carry it.
-        if old_emp_id and not new_emp_id:
-            raise HTTPException(
-                422,
-                detail=f"Employee ID '{old_emp_id}' is used by overtime, leave or PPE records and cannot be cleared. "
-                       "Issue a replacement ID instead."
-            )
+        # Clearing an issued id (issued -> blank) is allowed: _prepare_employee_write
+        # stores NULL and _follow_changed_employee re-points the history rows to
+        # blank, so a dummy number can be removed from the form (owner, 19 Dec 2026).
 
         # If employee_id is changing to a given (non-blank) value, make sure
         # the new one isn't taken — a blank id never clashes.
