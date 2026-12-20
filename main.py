@@ -261,7 +261,6 @@ for _name, _prefix, _tags in [
     ("document_folders", None, None),
     ("sops", None, None),
     ("photos", "/api", ["Photos"]),
-    ("ai_safety", "/api", ["AI Safety"]),
 ]:
     register_router(_name, _prefix, _tags)
 

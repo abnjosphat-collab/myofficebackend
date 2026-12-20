@@ -1,11 +1,12 @@
 # tests/test_maintenance_measures.py — M5: every measure has a hand-checked
 # answer. Fixtures are tiny on purpose: each expected number below was worked
 # out by hand from the rows above it.
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
 import app.routers.maintenance as m
+from app.clock import today_harare
 from app.routers.maintenance import get_maintenance_measures
 from app.maintenance_measures import (
     backlog_by_age,
@@ -265,14 +266,19 @@ def patch_supabase(monkeypatch):
 
 
 async def test_measures_endpoint_answers_all_seven_over_scoped_rows(patch_supabase):
+    # Dates are relative to the real today the endpoint uses: fixed calendar
+    # dates fall out of the rolling 90-day window as time passes.
+    today = today_harare()
+    def d(offset: int) -> str:
+        return (today + timedelta(days=offset)).isoformat()
     patch_supabase(
         work_orders=[
-            _wo(1, classification="planned_maintenance", status="completed", due_date="2026-10-01",
-                date_raised="2026-09-20", completed_at="2026-09-30T10:00:00",
+            _wo(1, classification="planned_maintenance", status="completed", due_date=d(-25),
+                date_raised=d(-36), completed_at=f"{d(-26)}T10:00:00",
                 total_time_worked="1h 00m"),
-            _wo(2, status="pending", date_raised="2026-10-20"),
+            _wo(2, status="pending", date_raised=d(-6)),
         ],
-        breakdowns=[_bd(9, breakdown_date="2026-10-05", downtime_minutes=60, repair_time_minutes=30)],
+        breakdowns=[_bd(9, breakdown_date=d(-21), downtime_minutes=60, repair_time_minutes=30)],
         equipment=[{"id": 7, "name": "Crusher 1"}],
     )
     got = await get_maintenance_measures(days=90, weeks=4)

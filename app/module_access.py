@@ -52,7 +52,6 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     "vfl": "/vfl",
     "pachedu": "/pachedu",
     "safety_complaints": "/safety_complaints",
-    "ai_safety": "/sheq",
     "services": "/services",
     "documents": "/documents",
     "document_folders": "/documents",
