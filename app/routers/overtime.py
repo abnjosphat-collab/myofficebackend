@@ -737,8 +737,8 @@ def _take_as_leave(overtime_id: int, body: TakeAsLeaveInput, current_user: dict)
 
 
 # ── Analyze — reads reason text + volume/trend, no external AI API required ────────
-# Same "no external AI API" design as app/routers/ai_safety.py: polars aggregation
-# with a pure-Python fallback, rule-based problem areas/recommendations. The frontend
+# No external AI API: polars aggregation with a pure-Python fallback,
+# rule-based problem areas/recommendations. The frontend
 # sends whatever it already has on screen (i.e. the currently filtered records), so
 # analysis is automatically scoped to whatever dates/status/type/employee(s) are
 # selected — this endpoint never queries the DB itself.
