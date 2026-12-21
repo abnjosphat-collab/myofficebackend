@@ -215,6 +215,16 @@ async def test_stamping_a_slip_seals_issued_lines(fake):
     assert writes[0]["payload"] == {"entry": {"employee_id": "C1", "ordered_at": "2026-12-20", "issued_at": "2026-12-21", "slip_id": "SLIP-20261221-1", "slipped_at": "2026-12-21T10:00:00Z"}}
 
 
+async def test_stamping_an_issued_slip_seals_issued_lines_separately(fake):
+    f = fake({"select_return": [
+        {"record_id": "41", "entry": {"employee_id": "C1", "ordered_at": "2026-12-20", "slip_id": "SLIP-20261221-1", "issued_at": "2026-12-21"}},
+    ]})
+    out = await stamp_order_lines(StampLines(record_ids=["41"], issued_slip_id="ISS-20261221-1", issued_slipped_at="2026-12-21T11:00:00Z"), current_user=USER)
+    assert out == {"stamped": 1}
+    writes = [c for c in f.state["calls"] if c["op"] == "update"]
+    assert writes[0]["payload"] == {"entry": {"employee_id": "C1", "ordered_at": "2026-12-20", "slip_id": "SLIP-20261221-1", "issued_at": "2026-12-21", "issued_slip_id": "ISS-20261221-1", "issued_slipped_at": "2026-12-21T11:00:00Z"}}
+
+
 async def test_stamping_with_no_marks_or_no_lines_touches_nothing(fake):
     f = fake()
     assert await stamp_order_lines(StampLines(record_ids=["41"]), current_user=USER) == {"stamped": 0}

@@ -46,12 +46,15 @@ class OrderLine(BaseModel):
     # person's current section from the register on the page, so a section move is never stale on the list.
     section: str = Field(default="", max_length=60)
     # Lifecycle stamps (21 Dec 2026): ordered_at when the line was actually ordered from stores/supplier,
-    # issued_at when it was issued to the person, and slip_id/slipped_at once it went onto a generated
-    # collection slip. Absent on pre-existing and unstamped lines; an empty string clears a stamp.
+    # slip_id/slipped_at once it went onto a generated collection slip (taken to stores to collect),
+    # issued_at when it was handed to its person, and issued_slip_id/issued_slipped_at once it went onto
+    # the separate issued slip. Absent on pre-existing and unstamped lines; an empty string clears a stamp.
     ordered_at: Optional[str] = None
     issued_at: Optional[str] = None
     slip_id: Optional[str] = None
     slipped_at: Optional[str] = None
+    issued_slip_id: Optional[str] = None
+    issued_slipped_at: Optional[str] = None
 
 
 class AddLines(BaseModel):
@@ -78,6 +81,8 @@ class PatchLine(BaseModel):
     issued_at: str | None = None
     slip_id: str | None = None
     slipped_at: str | None = None
+    issued_slip_id: str | None = None
+    issued_slipped_at: str | None = None
 
 
 @router.patch("/{record_id}")
@@ -130,6 +135,8 @@ class StampLines(BaseModel):
     issued_at: Optional[str] = None
     slip_id: Optional[str] = None
     slipped_at: Optional[str] = None
+    issued_slip_id: Optional[str] = None
+    issued_slipped_at: Optional[str] = None
 
 
 @router.post("/stamp")
