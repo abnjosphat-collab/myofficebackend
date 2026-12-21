@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from app.routers import ppe_order_list as ppe_mod
 from app.routers import saved_quotations as quo_mod
-from app.routers.ppe_order_list import AddLines, OrderLine, PatchLine, RemoveLines, add_order_lines, clear_order_list, list_order_lines, remove_order_lines, update_order_line
+from app.routers.ppe_order_list import AddLines, OrderLine, PatchLine, RemoveLines, StampLines, add_order_lines, clear_order_list, list_order_lines, remove_order_lines, stamp_order_lines, update_order_line
 from app.routers.saved_quotations import SaveQuotation, delete_quotation, list_quotations, save_quotation
 
 
@@ -188,6 +188,52 @@ async def test_updating_refuses_a_zero_quantity(fake):
     fake()
     with pytest.raises(ValidationError):
         PatchLine(qty=0)
+
+
+async def test_stamping_marks_ordered_on_each_named_line(fake):
+    f = fake({"select_return": [
+        {"record_id": "41", "entry": {"employee_id": "C1", "qty": 1}},
+        {"record_id": "42", "entry": {"employee_id": "C2", "qty": 2}},
+    ]})
+    out = await stamp_order_lines(StampLines(record_ids=["41", "42"], ordered_at="2026-12-21"), current_user=USER)
+    assert out == {"stamped": 2}
+    writes = [c for c in f.state["calls"] if c["op"] == "update"]
+    assert [w["payload"] for w in writes] == [
+        {"entry": {"employee_id": "C1", "qty": 1, "ordered_at": "2026-12-21"}},
+        {"entry": {"employee_id": "C2", "qty": 2, "ordered_at": "2026-12-21"}},
+    ]
+    assert [w["filters"] for w in writes] == [[("eq", "record_id", "41")], [("eq", "record_id", "42")]]
+
+
+async def test_stamping_a_slip_seals_issued_lines(fake):
+    f = fake({"select_return": [
+        {"record_id": "41", "entry": {"employee_id": "C1", "ordered_at": "2026-12-20", "issued_at": "2026-12-21"}},
+    ]})
+    out = await stamp_order_lines(StampLines(record_ids=["41"], slip_id="SLIP-20261221-1", slipped_at="2026-12-21T10:00:00Z"), current_user=USER)
+    assert out == {"stamped": 1}
+    writes = [c for c in f.state["calls"] if c["op"] == "update"]
+    assert writes[0]["payload"] == {"entry": {"employee_id": "C1", "ordered_at": "2026-12-20", "issued_at": "2026-12-21", "slip_id": "SLIP-20261221-1", "slipped_at": "2026-12-21T10:00:00Z"}}
+
+
+async def test_stamping_with_no_marks_or_no_lines_touches_nothing(fake):
+    f = fake()
+    assert await stamp_order_lines(StampLines(record_ids=["41"]), current_user=USER) == {"stamped": 0}
+    assert await stamp_order_lines(StampLines(record_ids=[], ordered_at="2026-12-21"), current_user=USER) == {"stamped": 0}
+    assert f.state["calls"] == []
+
+
+async def test_stamping_database_errors_are_500(fake):
+    fake({"raise_op": "select", "raise_msg": "db down"})
+    with pytest.raises(HTTPException) as exc:
+        await stamp_order_lines(StampLines(record_ids=["41"], ordered_at="2026-12-21"), current_user=USER)
+    assert exc.value.status_code == 500
+    assert "db down" not in exc.value.detail
+
+
+async def test_adding_a_line_keeps_its_lifecycle_stamps(fake):
+    f = fake({"upsert_return": [{"record_id": "41"}]})
+    await add_order_lines(AddLines(entries=[OrderLine(record_id="41", ordered_at="2026-12-21")]), current_user=USER)
+    assert f.state["calls"][0]["payload"][0]["entry"]["ordered_at"] == "2026-12-21"
 
 
 # ─── saved quotations ────────────────────────────────────────────────────────────────

@@ -45,6 +45,13 @@ class OrderLine(BaseModel):
     # The ordering section (Electrical, Mechanical, ...). Only free lines need it stored: a person's line takes the
     # person's current section from the register on the page, so a section move is never stale on the list.
     section: str = Field(default="", max_length=60)
+    # Lifecycle stamps (21 Dec 2026): ordered_at when the line was actually ordered from stores/supplier,
+    # issued_at when it was issued to the person, and slip_id/slipped_at once it went onto a generated
+    # collection slip. Absent on pre-existing and unstamped lines; an empty string clears a stamp.
+    ordered_at: Optional[str] = None
+    issued_at: Optional[str] = None
+    slip_id: Optional[str] = None
+    slipped_at: Optional[str] = None
 
 
 class AddLines(BaseModel):
@@ -67,6 +74,10 @@ class PatchLine(BaseModel):
     note: str | None = None
     kind: Literal["line"] | None = None
     source: Literal["manual"] | None = None
+    ordered_at: str | None = None
+    issued_at: str | None = None
+    slip_id: str | None = None
+    slipped_at: str | None = None
 
 
 @router.patch("/{record_id}")
@@ -111,6 +122,47 @@ async def update_order_line(record_id: str, body: PatchLine, department: Optiona
 
 class RemoveLines(BaseModel):
     record_ids: List[str] = Field(..., max_length=MAX_LINES_PER_REQUEST)
+
+
+class StampLines(BaseModel):
+    record_ids: List[str] = Field(..., max_length=MAX_LINES_PER_REQUEST)
+    ordered_at: Optional[str] = None
+    issued_at: Optional[str] = None
+    slip_id: Optional[str] = None
+    slipped_at: Optional[str] = None
+
+
+@router.post("/stamp")
+async def stamp_order_lines(body: StampLines, department: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
+    """Stamp lifecycle marks (ordered / issued / collection slip) onto the named lines.
+
+    Only the stamps actually sent are applied; an empty string clears that stamp (un-ordering a line).
+    Lines outside the caller's slice are left alone, scoped exactly as removal scopes them."""
+    stamps = {k: v for k, v in body.model_dump(exclude={"record_ids"}).items() if v is not None}
+    if not body.record_ids or not stamps:
+        return {"stamped": 0}
+    try:
+        found = await run_in_threadpool(
+            lambda: supabase.table(TABLE).select("*").in_("record_id", body.record_ids).execute()
+        )
+        rows = cast("list[dict]", found.data or [])
+        if viewer_scope(current_user) is None:
+            rows = unscoped_separate_filter(supabase, current_user, department, rows, _line_person)
+        else:
+            person_ids = person_ids_for(supabase, current_user)
+            rows = [r for r in rows if row_visible(current_user, TABLE, r, supabase, person_ids)]
+        stamped = 0
+        for row in rows:
+            entry = row.get("entry") if isinstance(row, dict) else None
+            merged = {**(entry if isinstance(entry, dict) else {}), **stamps}
+            await run_in_threadpool(
+                lambda rid=row.get("record_id"), m=merged: supabase.table(TABLE).update({"entry": m}).eq("record_id", rid).execute()
+            )
+            stamped += 1
+    except Exception as e:
+        logger.error(f"stamp_order_lines error: {e}")
+        raise server_error(e, "Stamping order lines")
+    return {"stamped": stamped}
 
 
 def _line_person(row: dict) -> Any:
