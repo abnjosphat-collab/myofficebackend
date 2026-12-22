@@ -2,7 +2,7 @@
 # idempotent re-posts and prune-to-newest-K logic (routers/notifications.py).
 import asyncio
 
-from app.routers.notifications import _dedupe, _prune_ids, mark_reads, ReadMark
+from app.routers.notifications import KEEP, _dedupe, _prune_ids, mark_reads, ReadMark
 
 
 def test_dedupe_trims_drops_blanks_and_repeats():
@@ -21,3 +21,10 @@ def test_prune_ids_nothing_to_prune():
 def test_mark_reads_empty_is_a_noop_without_db():
     result = asyncio.run(mark_reads(ReadMark(ids=[]), current_user={"user_id": "u1"}))
     assert result == {"saved": 0}
+
+
+def test_retention_and_payload_limit_cover_a_large_backlog():
+    # 500 was too small: marks aged out while their items were still live.
+    assert KEEP >= 5000
+    body = ReadMark(ids=[f"n{i}" for i in range(501)])
+    assert len(body.ids) == 501
