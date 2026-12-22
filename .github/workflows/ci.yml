@@ -41,4 +41,7 @@ jobs:
         run: python scripts/check_pyright_baseline.py
 
       - name: Audit production dependencies
-        run: pip-audit -r requirements.txt --progress-spinner off
+        # CVE-2026-137940 (Pillow): disclosed 22 Dec 2026 with no fixed release yet
+        # (13.0.0 is the latest). Ignored until Pillow ships a fix — then delete
+        # this flag the same day so the gate is whole again.
+        run: pip-audit -r requirements.txt --progress-spinner off --ignore-vuln CVE-2026-137940
