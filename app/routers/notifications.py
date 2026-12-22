@@ -18,11 +18,17 @@ from app.supabase_client import supabase
 
 router = APIRouter()
 
-KEEP = 500
+# Retention per account. 500 proved too small (owner audit, 22 Dec 2026): with
+# notices/tasks churning ids, older marks fell out of the window while their
+# items were still in a backlog, so read items resurrected as unread on other
+# devices. The frontend caps its local seen/pending stores at the same 5000 and
+# chunks its posts at 500 per request, so the two sides age out together only
+# past 5000 marks — far beyond any live backlog.
+KEEP = 5000
 
 
 class ReadMark(BaseModel):
-    ids: list[str] = Field(default_factory=list, max_length=500)
+    ids: list[str] = Field(default_factory=list, max_length=5000)
 
 
 def _dedupe(ids: list[str]) -> list[str]:
@@ -69,7 +75,7 @@ async def mark_reads(body: ReadMark, current_user: dict = Depends(get_current_us
         rows = cast(list[dict], (
             supabase.table("notification_reads").select("notif_id")
             .eq("user_id", user_id)
-            .order("read_at", desc=True).range(KEEP, KEEP + 500).execute().data or []
+            .order("read_at", desc=True).range(KEEP, KEEP + 10000).execute().data or []
         ))
         stale = _prune_ids(rows, keep=0)
         if stale:
