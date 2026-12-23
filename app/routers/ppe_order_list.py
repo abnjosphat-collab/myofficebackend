@@ -55,6 +55,9 @@ class OrderLine(BaseModel):
     slipped_at: Optional[str] = None
     issued_slip_id: Optional[str] = None
     issued_slipped_at: Optional[str] = None
+    # Follow-up chase (23 Dec 2026): the clerk flagged this line to check the person actually got the item.
+    # Cleared on the server whenever the line is stamped issued; unticking patches it back to false.
+    follow_up: bool = False
 
 
 class AddLines(BaseModel):
@@ -83,6 +86,7 @@ class PatchLine(BaseModel):
     slipped_at: str | None = None
     issued_slip_id: str | None = None
     issued_slipped_at: str | None = None
+    follow_up: bool | None = None
 
 
 @router.patch("/{record_id}")
@@ -146,6 +150,9 @@ async def stamp_order_lines(body: StampLines, department: Optional[str] = Query(
     Only the stamps actually sent are applied; an empty string clears that stamp (un-ordering a line).
     Lines outside the caller's slice are left alone, scoped exactly as removal scopes them."""
     stamps = {k: v for k, v in body.model_dump(exclude={"record_ids"}).items() if v is not None}
+    if stamps.get("issued_at"):
+        # Handed over: nobody needs chasing for this line any more.
+        stamps["follow_up"] = False
     if not body.record_ids or not stamps:
         return {"stamped": 0}
     try:
