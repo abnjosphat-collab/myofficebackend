@@ -381,6 +381,67 @@ async def test_renewal_by_edit_keeps_the_replaced_issue_in_history(patch_supabas
     assert result["issue_history"][0]["issue_date"] == "2026-10-28"
 
 
+async def test_bonus_issue_on_create_keeps_the_anchor(patch_supabase):
+    state = patch_supabase(ppe_records=[
+        {"id": 7, "employee_id": "E1", "employee_name": "J. Doe", "department": "Ops",
+         "ppe_type": "vest", "item_name": "Reflective vest", "size": "XXL",
+         "issue_date": "2026-10-28", "expiry_date": "2027-01-28", "status": "active",
+         "condition": "good", "notes": "", "issued_by": "Stores", "issue_history": []},
+    ])
+    record = PPEIssueCreate(
+        employee_name="J. Doe", employee_id="E1", ppe_type="vest",
+        item_name="Spare vest", size="XXL", issue_date="2026-11-05", expiry_date="2027-02-05",
+        issued_by="Stores", bonus_issue=True,
+    )
+    result = await create_ppe_record(record, current_user=_user())
+    assert result["id"] == 7
+    assert result["issue_date"] == "2026-10-28"
+    assert result["expiry_date"] == "2027-01-28"
+    assert len(state["ppe_records"]) == 1
+    assert len(result["issue_history"]) == 1
+    entry = result["issue_history"][0]
+    assert entry["bonus_issue"] is True
+    assert entry["issue_date"] == "2026-11-05"
+    assert entry["item_name"] == "Spare vest"
+    assert entry["expiry_date"] is None
+    updates = [c for c in state["calls"] if c["mode"] == "update"]
+    assert updates and set(updates[-1]["payload"]) == {"issue_history", "updated_at"}
+
+
+async def test_bonus_issue_without_a_holding_issues_normally(patch_supabase):
+    state = patch_supabase()
+    record = PPEIssueCreate(
+        employee_name="J. Doe", employee_id="E1", ppe_type="vest",
+        item_name="Reflective vest", issue_date="2026-11-05", expiry_date="2027-02-05",
+        bonus_issue=True,
+    )
+    result = await create_ppe_record(record, current_user=_user())
+    assert result["issue_date"] == "2026-11-05"
+    assert result["expiry_date"] == "2027-02-05"
+    assert result["issue_history"] == []
+    inserts = [c for c in state["calls"] if c["mode"] == "insert"]
+    assert inserts and "bonus_issue" not in inserts[-1]["payload"]
+
+
+async def test_bonus_issue_on_update_records_history_only(patch_supabase):
+    state = patch_supabase(ppe_records=[
+        {"id": 7, "employee_id": "E1", "employee_name": "J. Doe", "department": "Ops",
+         "ppe_type": "vest", "item_name": "Reflective vest", "size": "XXL",
+         "issue_date": "2026-10-28", "expiry_date": "2027-01-28", "status": "active",
+         "condition": "good", "notes": "", "issued_by": "Stores", "issue_history": []},
+    ])
+    result = await update_ppe_record(7, PPEIssueUpdate(issue_date="2026-11-05", expiry_date="2027-02-05", bonus_issue=True), current_user=_user())
+    assert result["issue_date"] == "2026-10-28"
+    assert result["expiry_date"] == "2027-01-28"
+    assert len(result["issue_history"]) == 1
+    entry = result["issue_history"][0]
+    assert entry["bonus_issue"] is True
+    assert entry["issue_date"] == "2026-11-05"
+    assert entry["expiry_date"] is None
+    updates = [c["payload"] for c in state["calls"] if c["mode"] == "update" and c["table"] == "ppe_records"]
+    assert updates and "issue_history" in updates[-1] and "issue_date" not in updates[-1] and "expiry_date" not in updates[-1]
+
+
 async def test_create_isoformats_expiry_date(patch_supabase):
     patch_supabase()
     record = PPEIssueCreate(
