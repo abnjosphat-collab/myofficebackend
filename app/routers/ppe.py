@@ -104,6 +104,10 @@ class PPEIssueCreate(BaseModel):
 
 
 
+    # An extra ("bonus") issue: recorded in the record's history only; the anchor issue and its expiry
+    # (the next due date) stay exactly as they are. Meaningful only when the person already holds this kind.
+    bonus_issue: bool = False
+
     @validator('failure_reason', always=True)
 
     def reason_only_with_the_flag(cls, v, values):
@@ -160,6 +164,8 @@ class PPEIssueUpdate(BaseModel):
     mine_section: Optional[str] = None
 
     premature_failure: Optional[bool] = None
+
+    bonus_issue: Optional[bool] = None
 
     failure_reason: Optional[str] = Field(default=None, max_length=300)
 
@@ -315,7 +321,26 @@ def _history_snapshot(row: dict) -> dict:
         "notes": row.get("notes"),
         "status": row.get("status"),
         "premature_failure": bool(row.get("premature_failure")),
+        "bonus_issue": bool(row.get("bonus_issue")),
         "failure_reason": row.get("failure_reason"),
+    }
+
+
+def _bonus_snapshot(source: dict) -> dict:
+    """One bonus (extra) issue, as entered: it joins the history but carries no expiry of its own, because
+    the record's anchor issue — and therefore the next due date — does not move for it."""
+    return {
+        "issue_date": _iso_date(source.get("issue_date")),
+        "expiry_date": None,
+        "item_name": source.get("item_name"),
+        "size": source.get("size"),
+        "issued_by": source.get("issued_by"),
+        "condition": source.get("condition"),
+        "notes": source.get("notes"),
+        "status": source.get("status"),
+        "premature_failure": False,
+        "failure_reason": None,
+        "bonus_issue": True,
     }
 
 
@@ -467,6 +492,8 @@ async def create_ppe_record(record: PPEIssueCreate, current_user: dict = Depends
         data_to_insert = _stamp_person(record.model_dump(), person)
         _set_one_size(data_to_insert, record.ppe_type)
 
+        bonus = bool(data_to_insert.pop("bonus_issue", False))
+
 
 
         # The same item issued to the same person on the same day twice is refused here, not just in the browser.
@@ -503,8 +530,12 @@ async def create_ppe_record(record: PPEIssueCreate, current_user: dict = Depends
             # it replaces moves into its history, instead of a second lookalike row.
             fold = {k: v for k, v in data_to_insert.items() if k != "created_at"}
             prior = continuing.get("issue_history")
-            fold["issue_history"] = [*(prior if isinstance(prior, list) else []), _history_snapshot(continuing)]
-            fold["updated_at"] = datetime.utcnow().isoformat()
+            if bonus:
+                # Extra issue: only the history grows; the anchor issue and its expiry stay put.
+                fold = {"issue_history": [*(prior if isinstance(prior, list) else []), _bonus_snapshot(data_to_insert)], "updated_at": datetime.utcnow().isoformat()}
+            else:
+                fold["issue_history"] = [*(prior if isinstance(prior, list) else []), _history_snapshot(continuing)]
+                fold["updated_at"] = datetime.utcnow().isoformat()
             response = supabase.table("ppe_records").update(fold).eq("id", continuing["id"]).execute()
         else:
             data_to_insert["issue_history"] = []
@@ -592,6 +623,8 @@ async def update_ppe_record(record_id: int, updated: PPEIssueUpdate, current_use
 
         assert_unchanged(existing, data_to_update.pop('expected_updated_at', None))
 
+        bonus = bool(data_to_update.pop("bonus_issue", None))
+
         _settle_premature(data_to_update, existing)
 
 
@@ -643,10 +676,14 @@ async def update_ppe_record(record_id: int, updated: PPEIssueUpdate, current_use
 
             
 
-        # Renewing (a new issue date) keeps the issue it replaces in the record's history.
-        if data_to_update.get('issue_date') and str(data_to_update['issue_date'])[:10] != _iso_date(existing.get('issue_date')):
-            prior = existing.get("issue_history")
-            data_to_update["issue_history"] = [*(prior if isinstance(prior, list) else []), _history_snapshot(existing)]
+        prior = existing.get("issue_history")
+        prior = prior if isinstance(prior, list) else []
+        if bonus:
+            # Extra issue: recorded in the history only — the anchor dates (the next due date) do not move.
+            data_to_update = {"issue_history": [*prior, _bonus_snapshot({**existing, **data_to_update})]}
+        elif data_to_update.get('issue_date') and str(data_to_update['issue_date'])[:10] != _iso_date(existing.get('issue_date')):
+            # Renewing (a new issue date) keeps the issue it replaces in the record's history.
+            data_to_update["issue_history"] = [*prior, _history_snapshot(existing)]
 
         touch(existing, data_to_update)
 
