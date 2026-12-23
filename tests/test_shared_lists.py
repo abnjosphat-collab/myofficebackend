@@ -240,6 +240,38 @@ async def test_stamping_database_errors_are_500(fake):
     assert "db down" not in exc.value.detail
 
 
+async def test_follow_up_patches_on_and_off(fake):
+    f = fake({"select_return": [{"record_id": "41", "entry": {"qty": 1}, "added_at": "2026-10-05T08:00:00Z"}]})
+    out = await update_order_line("41", PatchLine(follow_up=True), current_user=USER)
+    assert out["follow_up"] is True
+    writes = [c for c in f.state["calls"] if c["op"] == "update"]
+    assert writes[-1]["payload"] == {"entry": {"qty": 1, "follow_up": True}}
+    out = await update_order_line("41", PatchLine(follow_up=False), current_user=USER)
+    assert out["follow_up"] is False
+    writes = [c for c in f.state["calls"] if c["op"] == "update"]
+    assert writes[-1]["payload"] == {"entry": {"qty": 1, "follow_up": False}}
+
+
+async def test_stamping_issued_clears_follow_up(fake):
+    f = fake({"select_return": [
+        {"record_id": "41", "entry": {"employee_id": "C1", "follow_up": True, "ordered_at": "2026-12-20"}},
+    ]})
+    out = await stamp_order_lines(StampLines(record_ids=["41"], issued_at="2026-12-21"), current_user=USER)
+    assert out == {"stamped": 1}
+    writes = [c for c in f.state["calls"] if c["op"] == "update"]
+    assert writes[0]["payload"] == {"entry": {"employee_id": "C1", "follow_up": False, "ordered_at": "2026-12-20", "issued_at": "2026-12-21"}}
+
+
+async def test_stamping_other_marks_keeps_follow_up(fake):
+    f = fake({"select_return": [
+        {"record_id": "41", "entry": {"employee_id": "C1", "follow_up": True}},
+    ]})
+    out = await stamp_order_lines(StampLines(record_ids=["41"], ordered_at="2026-12-21"), current_user=USER)
+    assert out == {"stamped": 1}
+    writes = [c for c in f.state["calls"] if c["op"] == "update"]
+    assert writes[0]["payload"] == {"entry": {"employee_id": "C1", "follow_up": True, "ordered_at": "2026-12-21"}}
+
+
 async def test_adding_a_line_keeps_its_lifecycle_stamps(fake):
     f = fake({"upsert_return": [{"record_id": "41"}]})
     await add_order_lines(AddLines(entries=[OrderLine(record_id="41", ordered_at="2026-12-21")]), current_user=USER)
