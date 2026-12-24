@@ -1411,6 +1411,8 @@ class PPEEventIn(BaseModel):
 
     issue_date: Optional[date] = None
 
+    expiry_date: Optional[date] = None
+
     # Return / correction target; replacements link through these, never by name.
 
     record_id: Optional[int] = None
@@ -1572,7 +1574,24 @@ async def _event_correction(entry: PPEEventIn, actor: str, current_user: dict) -
 
                            person_ids_for(supabase, current_user), detail="PPE record not found")
 
-    patch: dict = {}
+    # A correction can fix the current holding's dates (target "current", the
+    # default) or one earlier issue inside the record's history (target
+    # "history", by stored index, oldest first). Removing is history-only:
+    # a mistaken earlier issue can be taken out, with its snapshot kept in
+    # this event's evidence; the current holding is returned/archived instead.
+    target = str(evidence.get("target") or "current")
+
+    action = str(evidence.get("action") or "correct")
+
+    if target not in ("current", "history") or action not in ("correct", "remove"):
+
+        raise HTTPException(status_code=400, detail="A correction target must be 'current' or 'history', action 'correct' or 'remove'.")
+
+    if action == "remove" and target != "history":
+
+        raise HTTPException(status_code=400, detail="Only an earlier history issue can be removed; return or archive the current holding instead.")
+
+    supplied: dict = {}
 
     for field in ("issue_date", "expiry_date"):
 
@@ -1580,19 +1599,61 @@ async def _event_correction(entry: PPEEventIn, actor: str, current_user: dict) -
 
         if value is not None:
 
-            patch[field] = value.isoformat()
+            supplied[field] = value.isoformat()
 
-    if not patch:
+    patch: dict = {}
 
-        raise HTTPException(status_code=400, detail="Nothing correctable was supplied (issue_date, expiry_date).")
+    if target == "history":
 
-    before = {k: existing.get(k) for k in patch}
+        history = existing.get("issue_history")
+
+        history = history if isinstance(history, list) else []
+
+        index = evidence.get("history_index")
+
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(history) or not isinstance(history[index], dict):
+
+            raise HTTPException(status_code=400, detail="A history correction needs the earlier issue being corrected.")
+
+        snapshot = history[index]
+
+        if action == "remove":
+
+            before = {"history_index": index, "entry": dict(snapshot)}
+
+            after = {"history_index": index, "entry": None}
+
+            patch = {"issue_history": [*history[:index], *history[index + 1:]]}
+
+        else:
+
+            if not supplied:
+
+                raise HTTPException(status_code=400, detail="Nothing correctable was supplied (issue_date, expiry_date).")
+
+            before = {"history_index": index, **{k: snapshot.get(k) for k in supplied}}
+
+            after = {"history_index": index, **supplied}
+
+            patch = {"issue_history": [*history[:index], {**snapshot, **supplied}, *history[index + 1:]]}
+
+    else:
+
+        if not supplied:
+
+            raise HTTPException(status_code=400, detail="Nothing correctable was supplied (issue_date, expiry_date).")
+
+        before = {k: existing.get(k) for k in supplied}
+
+        after = dict(supplied)
+
+        patch = dict(supplied)
 
     patch["updated_at"] = datetime.utcnow().isoformat()
 
     supabase.table("ppe_records").update(patch).eq("id", entry.record_id).execute()
 
-    evidence = {**evidence, "before": before, "after": {k: patch[k] for k in before}}
+    evidence = {**evidence, "before": before, "after": after}
 
     effective = entry.issue_date.isoformat() if entry.issue_date else (existing.get("issue_date") or "")
 

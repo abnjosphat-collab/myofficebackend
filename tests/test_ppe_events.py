@@ -284,6 +284,72 @@ async def test_correction_supersedes_record_and_keeps_audit(ppe_events_env):
     assert event["evidence"]["after"]["issue_date"] == "2026-03-03"
 
 
+def _seeded_record_with_history(ppe_events_env):
+    ppe_events_env["records"].append(
+        {"id": 7, "employee_id": "C1001", "employee_name": "Tendai Moyo", "department": "Mining",
+         "mine_section": "Shaft A", "ppe_type": "jacket", "issue_date": "2026-02-02",
+         "expiry_date": "2028-02-02", "status": "active",
+         "issue_history": [
+             {"issue_date": "2025-06-09", "expiry_date": "2027-06-09", "item_name": "Jacket"},
+             {"issue_date": "2026-01-02", "expiry_date": "2028-01-02", "item_name": "Jacket"},
+         ]})
+    return ppe_events_env["records"][0]
+
+
+async def test_correction_fixes_an_earlier_history_issue_date(ppe_events_env):
+    from datetime import date
+    record = _seeded_record_with_history(ppe_events_env)
+    await record_ppe_event(
+        PPEEventIn(kind="correction", employee_id="C1001", ppe_type="jacket", record_id=7,
+                   issue_date=date(2025, 6, 11), expiry_date=date(2027, 6, 11),
+                   evidence={"supervisor": "S. Boss", "note": "captured on the 9th, issued on the 11th",
+                             "target": "history", "history_index": 0},
+                   idempotency_key="k-hist1"),
+        _manager())
+    assert record["issue_history"][0]["issue_date"] == "2025-06-11"
+    assert record["issue_history"][0]["expiry_date"] == "2027-06-11"
+    assert record["issue_history"][1]["issue_date"] == "2026-01-02"
+    assert record["issue_date"] == "2026-02-02"
+    evidence = ppe_events_env["events"][-1]["evidence"]
+    assert evidence["before"] == {"history_index": 0, "issue_date": "2025-06-09", "expiry_date": "2027-06-09"}
+    assert evidence["after"] == {"history_index": 0, "issue_date": "2025-06-11", "expiry_date": "2027-06-11"}
+
+
+async def test_correction_removes_a_mistaken_history_issue(ppe_events_env):
+    record = _seeded_record_with_history(ppe_events_env)
+    await record_ppe_event(
+        PPEEventIn(kind="correction", employee_id="C1001", ppe_type="jacket", record_id=7,
+                   evidence={"supervisor": "S. Boss", "note": "recorded twice by mistake",
+                             "target": "history", "history_index": 0, "action": "remove"},
+                   idempotency_key="k-hist2"),
+        _manager())
+    assert len(record["issue_history"]) == 1
+    assert record["issue_history"][0]["issue_date"] == "2026-01-02"
+    evidence = ppe_events_env["events"][-1]["evidence"]
+    assert evidence["before"]["entry"]["issue_date"] == "2025-06-09"
+    assert evidence["after"]["entry"] is None
+
+
+async def test_correction_history_needs_a_real_entry(ppe_events_env):
+    _seeded_record_with_history(ppe_events_env)
+    with pytest.raises(HTTPException) as exc:
+        await record_ppe_event(
+            PPEEventIn(kind="correction", employee_id="C1001", ppe_type="jacket", record_id=7,
+                       evidence={"supervisor": "S. Boss", "note": "no such entry",
+                                 "target": "history", "history_index": 5},
+                       idempotency_key="k-hist3"),
+            _manager())
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        await record_ppe_event(
+            PPEEventIn(kind="correction", employee_id="C1001", ppe_type="jacket", record_id=7,
+                       evidence={"supervisor": "S. Boss", "note": "current holding cannot be removed here",
+                                 "target": "current", "action": "remove"},
+                       idempotency_key="k-hist4"),
+            _manager())
+    assert exc.value.status_code == 400
+
+
 def test_zero_quantity_never_stored():
     from datetime import date
     with pytest.raises(ValidationError):
