@@ -206,6 +206,46 @@ async def cmms_summary(current_user: dict = Depends(get_current_user)):
         raise server_error(e, "Loading CMMS summary")
 
 
+def _distinct_values(table: str, column: str, user: dict) -> list[str]:
+    """Distinct non-blank values of one column, scoped as the list is. The
+    asset and assignment registers are small (hundreds), so one paged sweep
+    server-side is cheaper than a distinct-values round trip per filter."""
+    values: set[str] = set()
+    start = 0
+    while True:
+        query = apply_list_scope(
+            supabase.table(table).select(column).order("id", desc=False).range(start, start + 999),
+            user, table, supabase,
+        )
+        rows = _rows(query.execute())
+        for row in rows:
+            value = row.get(column)
+            if value is not None and str(value).strip():
+                values.add(str(value))
+        if len(rows) < 1000:
+            return sorted(values)
+        start += 1000
+
+
+@router.get("/filters")
+async def cmms_filters(current_user: dict = Depends(get_current_user)):
+    """Filter choices for the CMMS pages, taken from the data itself (the
+    eMaint codes and statuses are not a fixed list worth hard-coding)."""
+    def run() -> dict:
+        return {
+            "asset_types": _distinct_values("cmms_assets", "asset_type", current_user),
+            "available_statuses": _distinct_values("cmms_assets", "available_status", current_user),
+            "departments": _distinct_values("cmms_assets", "department", current_user),
+            "criticalities": _distinct_values("cmms_assets", "criticality", current_user),
+            "assignment_statuses": _distinct_values("cmms_assignments", "assignment_status", current_user),
+        }
+
+    try:
+        return await run_in_threadpool(run)
+    except Exception as e:
+        raise server_error(e, "Loading CMMS filters")
+
+
 def _count_unlinked_assignments(user: dict) -> int:
     query = apply_list_scope(
         supabase.table("cmms_assignments").select("id", count="exact", head=True).is_("asset_id", "null"),

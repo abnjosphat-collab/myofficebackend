@@ -227,6 +227,15 @@ def test_assignment_list_filters_by_asset(monkeypatch):
     assert empty["total"] == 0 and empty["items"] == []
 
 
+def test_filters_endpoint_lists_distinct_values_from_data(monkeypatch):
+    client = _client(monkeypatch)
+    body = client.get("/api/cmms/filters").json()
+    assert body["asset_types"] == ["CRU", "MOT", "PUM"]
+    assert body["available_statuses"] == ["Available", "Out of Service"]
+    assert body["departments"] == ["Engineering"]
+    assert body["assignment_statuses"] == ["Assigned"]
+
+
 def test_summary_counts(monkeypatch):
     client = _client(monkeypatch)
     body = client.get("/api/cmms/summary").json()
