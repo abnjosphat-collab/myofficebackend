@@ -43,6 +43,13 @@ ASSIGNMENT_COLUMNS = (
     "created_by_text,updated_by_text,source_created_at,source_updated_at,"
     "created_at,updated_at"
 )
+SCHEDULED_COLUMNS = (
+    "id,emaint_number,description,task_text,type_code,enabled,has_projections,"
+    "projection_length,projection_interval,suppression_days,populate_children_assets,"
+    "copy_custom_fields,schedule_interval,schedule_interval_amount,is_shadow,"
+    "lead_time,align_based_on,start_time,asset_id,asset_text,created_by_text,"
+    "updated_by_text,source_created_at,source_updated_at,created_at,updated_at"
+)
 EMPLOYEE_COLUMNS = (
     "id,employee_id,employee_id_string,first_name,last_name,designation,"
     "department,section,phone,email,archived"
@@ -55,6 +62,11 @@ def _term(q: str) -> str:
     return " ".join(cleaned.split()).strip()
 
 
+def _norm_text(value) -> str:
+    """Normalised text for equality matching work order wording across tables."""
+    return " ".join(str(value or "").strip().lower().split())
+
+
 def _page_params(page: int, page_size: int) -> tuple[int, int, int, int]:
     """Normalise paging input to (page, page_size, start, end) inclusive for .range()."""
     page = max(1, page)
@@ -64,7 +76,8 @@ def _page_params(page: int, page_size: int) -> tuple[int, int, int, int]:
 
 
 def _filtered(table: str, columns: str, user: dict, *, q: str = "", q_cols: tuple[str, ...] = (),
-              filters: Optional[dict[str, Any]] = None, count_only: bool = False):
+              filters: Optional[dict[str, Any]] = None, count_only: bool = False,
+              null_filters: tuple[str, ...] = (), not_null_filters: tuple[str, ...] = ()):
     """One scoped, filtered query builder shared by the count and page reads."""
     if count_only:
         query = supabase.table(table).select("id", count="exact", head=True)
@@ -73,6 +86,10 @@ def _filtered(table: str, columns: str, user: dict, *, q: str = "", q_cols: tupl
     for col, val in (filters or {}).items():
         if val is not None and val != "":
             query = query.eq(col, val)
+    for col in null_filters:
+        query = query.is_(col, "null")
+    for col in not_null_filters:
+        query = query.not_.is_(col, "null")
     term = _term(q)
     if term and q_cols:
         query = query.or_(",".join(f"{c}.ilike.%{term}%" for c in q_cols))
@@ -81,12 +98,15 @@ def _filtered(table: str, columns: str, user: dict, *, q: str = "", q_cols: tupl
 
 def _paged(table: str, columns: str, user: dict, *, q: str = "", q_cols: tuple[str, ...] = (),
            filters: Optional[dict[str, Any]] = None, order_col: str = "id",
-           desc: bool = False, page: int = 1, page_size: int = PAGE_SIZE_DEFAULT) -> dict:
+           desc: bool = False, page: int = 1, page_size: int = PAGE_SIZE_DEFAULT,
+           null_filters: tuple[str, ...] = (), not_null_filters: tuple[str, ...] = ()) -> dict:
     """Server-side paged list: one head count plus one ranged read, same filters."""
     page, page_size, start, end = _page_params(page, page_size)
     total = _filtered(table, columns, user, q=q, q_cols=q_cols, filters=filters,
-                      count_only=True).execute().count or 0
-    query = _filtered(table, columns, user, q=q, q_cols=q_cols, filters=filters)
+                      count_only=True, null_filters=null_filters,
+                      not_null_filters=not_null_filters).execute().count or 0
+    query = _filtered(table, columns, user, q=q, q_cols=q_cols, filters=filters,
+                      null_filters=null_filters, not_null_filters=not_null_filters)
     query = query.order(order_col, desc=desc).order("id", desc=False).range(start, end)
     items = cast(list[dict], query.execute().data or [])
     return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -197,6 +217,7 @@ async def cmms_summary(current_user: dict = Depends(get_current_user)):
             "parts": _count("cmms_parts", current_user),
             "contacts": _count("cmms_contacts", current_user),
             "assignments": _count("cmms_assignments", current_user),
+            "scheduled_work_orders": _count("cmms_scheduled_work_orders", current_user),
             "assignments_without_asset": _count_unlinked_assignments(current_user),
         }
 
@@ -319,8 +340,16 @@ def _asset_detail(row_id: int, user: dict) -> dict:
             .eq("equipment_id", row["equipment_id"]).limit(1).execute()
         )
         equipment = found[0] if found else None
+    scheduled = _rows(
+        apply_list_scope(
+            supabase.table("cmms_scheduled_work_orders").select(SCHEDULED_COLUMNS)
+            .eq("asset_id", row_id).order("description", desc=False).limit(LINK_LIMIT),
+            user, "cmms_scheduled_work_orders", supabase,
+        ).execute()
+    )
     return {"asset": row, "children": children, "parts": parts,
-            "assignments": assignments, "equipment": equipment}
+            "assignments": assignments, "equipment": equipment,
+            "scheduled_work_orders": scheduled}
 
 
 def _one_raw(table: str, row_id: int) -> Optional[dict]:
@@ -768,7 +797,22 @@ def _assignment_detail(row_id: int, user: dict) -> dict:
     employee = None
     if row.get("employee_db_id"):
         employee = _employee_of({"employee_db_id": row["employee_db_id"]}, user)
-    return {"assignment": row, "contact": contact, "asset": asset, "employee": employee}
+    wanted = _norm_text(row.get("work_order_text"))
+    scheduled_matches: list[dict] = []
+    if wanted:
+        candidates = _rows(
+            apply_list_scope(
+                supabase.table("cmms_scheduled_work_orders").select(SCHEDULED_COLUMNS)
+                .order("description", desc=False).limit(1000),
+                user, "cmms_scheduled_work_orders", supabase,
+            ).execute()
+        )
+        scheduled_matches = [
+            r for r in candidates
+            if _norm_text(r.get("description")) == wanted or _norm_text(r.get("task_text")) == wanted
+        ][:LINK_LIMIT]
+    return {"assignment": row, "contact": contact, "asset": asset, "employee": employee,
+            "scheduled_work_orders": scheduled_matches}
 
 
 @router.get("/assignments/{assignment_id}")
@@ -840,3 +884,163 @@ async def delete_assignment(assignment_id: int,
         raise
     except Exception as e:
         raise server_error(e, "Deleting CMMS assignment")
+
+
+# --------------------------------------------------------------------------- #
+# Scheduled work orders (eMaint PM templates)
+# --------------------------------------------------------------------------- #
+class ScheduledWoIn(BaseModel):
+    emaint_number: int = Field(..., gt=0)
+    description: str = Field(..., min_length=1)
+    task_text: Optional[str] = None
+    type_code: Optional[str] = None
+    enabled: bool = True
+    has_projections: Optional[bool] = None
+    projection_length: Optional[str] = None
+    projection_interval: Optional[str] = None
+    suppression_days: Optional[str] = None
+    populate_children_assets: Optional[bool] = None
+    copy_custom_fields: Optional[bool] = None
+    schedule_interval: Optional[str] = None
+    schedule_interval_amount: Optional[str] = None
+    is_shadow: Optional[bool] = None
+    lead_time: Optional[str] = None
+    align_based_on: Optional[str] = None
+    start_time: Optional[str] = None
+    asset_id: Optional[int] = None
+    asset_text: Optional[str] = None
+
+
+def _scheduled_payload(payload: ScheduledWoIn, user: dict, *, require_number: bool = True) -> dict:
+    data = payload.model_dump(exclude_none=True)
+    if not require_number:
+        data.pop("emaint_number", None)
+    asset_id = data.get("asset_id")
+    if asset_id is not None:
+        asset = _visible_row("cmms_assets", asset_id, user, "CMMS asset not found")
+        data["asset_text"] = data.get("asset_text") or asset.get("description")
+    return data
+
+
+def _scheduled_list(user: dict, q: str, filters: dict, matched: Optional[str],
+                    page: int, page_size: int) -> dict:
+    null_filters = ("asset_id",) if matched == "false" else ()
+    not_null_filters = ("asset_id",) if matched == "true" else ()
+    return _paged("cmms_scheduled_work_orders", SCHEDULED_COLUMNS, user, q=q,
+                  q_cols=("description", "task_text", "asset_text"),
+                  filters=filters, order_col="description", desc=False,
+                  page=page, page_size=page_size,
+                  null_filters=null_filters, not_null_filters=not_null_filters)
+
+
+@router.get("/scheduled-work-orders")
+async def list_scheduled_work_orders(q: str = Query(""), enabled: Optional[bool] = Query(None),
+                                     schedule_interval: Optional[str] = Query(None),
+                                     asset_id: Optional[int] = Query(None),
+                                     matched: Optional[str] = Query(None),
+                                     page: int = Query(1), page_size: int = Query(PAGE_SIZE_DEFAULT),
+                                     current_user: dict = Depends(get_current_user)):
+    """Paged scheduled work orders. `matched=false/true` filters on whether an
+    asset could be matched from the description at import."""
+    try:
+        filters = {"enabled": enabled, "schedule_interval": schedule_interval, "asset_id": asset_id}
+        return await run_in_threadpool(
+            _scheduled_list, current_user, q, filters, matched, page, page_size
+        )
+    except Exception as e:
+        raise server_error(e, "Loading scheduled work orders")
+
+
+def _scheduled_detail(row_id: int, user: dict) -> dict:
+    row = _visible_row("cmms_scheduled_work_orders", row_id, user, "Scheduled work order not found")
+    asset = _one_raw("cmms_assets", row["asset_id"]) if row.get("asset_id") else None
+    if asset is not None:
+        assert_row_visible(user, "cmms_assets", asset, db=supabase,
+                           detail="Scheduled work order not found")
+    wanted = {_norm_text(row.get("description")), _norm_text(row.get("task_text"))} - {""}
+    assignments: list[dict] = []
+    if wanted:
+        candidates = _rows(
+            apply_list_scope(
+                supabase.table("cmms_assignments").select(ASSIGNMENT_COLUMNS)
+                .order("starts_at", desc=True).limit(1000),
+                user, "cmms_assignments", supabase,
+            ).execute()
+        )
+        assignments = [
+            r for r in candidates if _norm_text(r.get("work_order_text")) in wanted
+        ][:LINK_LIMIT]
+    return {"scheduled_work_order": row, "asset": asset, "assignments": assignments}
+
+
+@router.get("/scheduled-work-orders/{swo_id}")
+async def get_scheduled_work_order(swo_id: int, current_user: dict = Depends(get_current_user)):
+    """One scheduled work order with its matched asset and the assignments
+    booked to the same work order wording."""
+    try:
+        return await run_in_threadpool(_scheduled_detail, swo_id, current_user)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Loading scheduled work order")
+
+
+@router.post("/scheduled-work-orders")
+@router.post("/scheduled-work-orders/")
+async def create_scheduled_work_order(payload: ScheduledWoIn,
+                                      current_user: dict = Depends(get_current_user)):
+    """Create a scheduled work order template (409 on a number clash)."""
+    try:
+        data = stamp_create(current_user, "cmms_scheduled_work_orders",
+                            _scheduled_payload(payload, current_user), db=supabase)
+        try:
+            created = _rows(supabase.table("cmms_scheduled_work_orders").insert(data).execute())
+        except Exception as e:
+            if "unique" in str(e).lower() or "duplicate" in str(e).lower():
+                raise HTTPException(status_code=409, detail="A scheduled work order with this number already exists")
+            raise
+        if not created:
+            raise HTTPException(status_code=500, detail="No data returned after insertion")
+        return created[0]
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Creating scheduled work order")
+
+
+@router.put("/scheduled-work-orders/{swo_id}")
+async def update_scheduled_work_order(swo_id: int, payload: ScheduledWoIn,
+                                      current_user: dict = Depends(get_current_user)):
+    """Update a scheduled work order template."""
+    try:
+        existing = _visible_row("cmms_scheduled_work_orders", swo_id, current_user,
+                                "Scheduled work order not found")
+        data = _scheduled_payload(payload, current_user, require_number=False)
+        _assert_can_edit("cmms_scheduled_work_orders", existing, data, current_user,
+                         "Scheduled work order not found")
+        updated = _rows(
+            supabase.table("cmms_scheduled_work_orders").update(data)
+            .eq("id", swo_id).execute()
+        )
+        if not updated:
+            raise HTTPException(status_code=500, detail="No data returned after update")
+        return updated[0]
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Updating scheduled work order")
+
+
+@router.delete("/scheduled-work-orders/{swo_id}")
+async def delete_scheduled_work_order(swo_id: int,
+                                      current_user: dict = Depends(require_role("manager"))):
+    """Delete a scheduled work order template (manager)."""
+    try:
+        _visible_row("cmms_scheduled_work_orders", swo_id, current_user,
+                     "Scheduled work order not found")
+        supabase.table("cmms_scheduled_work_orders").delete().eq("id", swo_id).execute()
+        return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Deleting scheduled work order")

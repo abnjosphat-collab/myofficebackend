@@ -71,6 +71,16 @@ def _store(**overrides):
              "starts_at": "2026-12-09T11:27:21+00:00", "ends_at": "2026-12-09T12:27:21+00:00",
              "assignment_status": "Assigned", "status_code": "P"},
         ],
+        "cmms_scheduled_work_orders": [
+            {"id": 1, "emaint_number": 380, "description": "Primary Crusher - Weekly PM - Fitter",
+             "task_text": "Primary Crusher - Weekly PM - Fitter", "type_code": "P",
+             "enabled": True, "schedule_interval": "Week", "schedule_interval_amount": "1",
+             "asset_id": 1, "asset_text": "Primary Crusher"},
+            {"id": 2, "emaint_number": 379, "description": "Compressor Service every 4000hrs",
+             "task_text": "Compressor Service every 4000hrs", "type_code": "P",
+             "enabled": True, "schedule_interval": "Custom", "schedule_interval_amount": "",
+             "asset_id": None, "asset_text": None},
+        ],
     }
     store.update(overrides)
     return store
@@ -227,6 +237,42 @@ def test_assignment_list_filters_by_asset(monkeypatch):
     assert empty["total"] == 0 and empty["items"] == []
 
 
+def test_scheduled_list_search_and_matched_filter(monkeypatch):
+    client = _client(monkeypatch)
+    body = client.get("/api/cmms/scheduled-work-orders").json()
+    assert body["total"] == 2
+    unmatched = client.get("/api/cmms/scheduled-work-orders", params={"matched": "false"}).json()
+    assert unmatched["total"] == 1
+    assert unmatched["items"][0]["description"] == "Compressor Service every 4000hrs"
+    by_asset = client.get("/api/cmms/scheduled-work-orders", params={"asset_id": 1}).json()
+    assert by_asset["total"] == 1
+
+
+def test_scheduled_detail_links_asset_and_assignments(monkeypatch):
+    client = _client(monkeypatch)
+    body = client.get("/api/cmms/scheduled-work-orders/1").json()
+    assert body["asset"]["asset_code"] == "D-PP-44-CRU-001"
+    assert [a["assignment_number"] for a in body["assignments"]] == [54]
+
+
+def test_scheduled_create_derives_asset_text(monkeypatch):
+    client = _client(monkeypatch)
+    created = client.post("/api/cmms/scheduled-work-orders", json={
+        "emaint_number": 900, "description": "Crusher Drive Motor - Monthly",
+        "schedule_interval": "Month", "schedule_interval_amount": "1", "asset_id": 2,
+    })
+    assert created.status_code == 200, created.text
+    assert created.json()["asset_text"] == "Crusher Drive Motor"
+
+
+def test_asset_and_assignment_details_include_scheduled_work_orders(monkeypatch):
+    client = _client(monkeypatch)
+    asset_body = client.get("/api/cmms/assets/1").json()
+    assert [s["emaint_number"] for s in asset_body["scheduled_work_orders"]] == [380]
+    assignment_body = client.get("/api/cmms/assignments/1").json()
+    assert [s["emaint_number"] for s in assignment_body["scheduled_work_orders"]] == [380]
+
+
 def test_filters_endpoint_lists_distinct_values_from_data(monkeypatch):
     client = _client(monkeypatch)
     body = client.get("/api/cmms/filters").json()
@@ -240,7 +286,7 @@ def test_summary_counts(monkeypatch):
     client = _client(monkeypatch)
     body = client.get("/api/cmms/summary").json()
     assert body == {"assets": 3, "parts": 2, "contacts": 1, "assignments": 1,
-                    "assignments_without_asset": 0}
+                    "scheduled_work_orders": 2, "assignments_without_asset": 0}
 
 
 # --------------------------------------------------------------------------- #
@@ -283,6 +329,22 @@ def test_import_matching_by_email_name_and_work_order_text():
     assert imp.match_employee(by_name_row, by_email, by_name)["id"] == 2
     unmatched = imp.contact_row({"E-mail": "x@y.z", "Full Name / Display Name": "Out Sider"})
     assert imp.match_employee(unmatched, by_email, by_name) is None
+
+    swo = imp.scheduled_wo_row({
+        "Number": "380", "Created On": "07-28-2026 18:05:13",
+        "Created By": "Dedicated Integration User", "Updated On": "08-18-2026 09:41:04",
+        "Updated By": "Dedicated Integration User", "Type": "P",
+        "Description": "Compressor Service every 22000hrs", "Has Projections": "True",
+        "Projection Length": "30", "Projection Interval": "d", "Suppression Days": "1",
+        "Task": "Compressor Service every 22000hrs", "Enabled": "True",
+        "Populate children Assets": "False", "Copy Custom Fields To Work Order": "True",
+        "Schedule Interval": "Custom", "Schedule Interval Amount": "",
+        "Is Shadow": "False", "Lead Time": "", "Align next Work Order based on": "",
+        "Start Time": "",
+    })
+    assert swo["emaint_number"] == 380 and swo["enabled"] is True
+    assert swo["source_created_at"] == "2026-07-28T18:05:13"
+    assert swo["schedule_interval"] == "Custom"
 
     assets = [(1, "Primary Crusher", None), (2, "Lobe Shaft Winder", "Southwell Winder")]
     picked = imp.match_asset("Southwell Winder - Weekly PM - Fitter", assets)

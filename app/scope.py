@@ -111,6 +111,7 @@ TABLES: dict[str, dict[str, Any]] = {
                       "column2": "employee_id", "id_kind2": "register"},
     "cmms_assignments": {"rule": "person", "column": "employee_db_id", "id_kind": "db",
                          "column2": "employee_id", "id_kind2": "register"},
+    "cmms_scheduled_work_orders": {"rule": "inherits", "parent": "cmms_assets", "via": "asset_id"},
     # -- documents subtree (Batch 5) ---------------------------------------
     # Visible iff at or under the scope's root folder: the top-level folder
     # named for the scope. Unfiled rows (NULL link) are hidden from scoped

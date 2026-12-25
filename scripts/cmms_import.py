@@ -89,6 +89,50 @@ def part_row(r: dict) -> dict:
     }
 
 
+def parse_source_datetime(v):
+    """eMaint timestamps in the CSV exports are MM-DD-YYYY HH:MM:SS (the second
+    component exceeds 12 in the data, which settles the order). Returns an
+    ISO string, or the raw text when no known format fits."""
+    if v is None or str(v).strip() == "":
+        return None
+    from datetime import datetime
+
+    raw = str(v).strip()
+    for fmt in ("%m-%d-%Y %H:%M:%S", "%m-%d-%Y %H:%M", "%m-%d-%Y",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(raw, fmt).isoformat()
+        except ValueError:
+            continue
+    return raw
+
+
+def scheduled_wo_row(r: dict) -> dict:
+    return {
+        "emaint_number": parse_int(r.get("Number")),
+        "description": text(r.get("Description")),
+        "task_text": text(r.get("Task")),
+        "type_code": text(r.get("Type")),
+        "enabled": parse_bool(r.get("Enabled")),
+        "has_projections": parse_bool(r.get("Has Projections")),
+        "projection_length": text(r.get("Projection Length")),
+        "projection_interval": text(r.get("Projection Interval")),
+        "suppression_days": text(r.get("Suppression Days")),
+        "populate_children_assets": parse_bool(r.get("Populate children Assets")),
+        "copy_custom_fields": parse_bool(r.get("Copy Custom Fields To Work Order")),
+        "schedule_interval": text(r.get("Schedule Interval")),
+        "schedule_interval_amount": text(r.get("Schedule Interval Amount")),
+        "is_shadow": parse_bool(r.get("Is Shadow")),
+        "lead_time": text(r.get("Lead Time")),
+        "align_based_on": text(r.get("Align next Work Order based on")),
+        "start_time": text(r.get("Start Time")),
+        "created_by_text": text(r.get("Created By")),
+        "updated_by_text": text(r.get("Updated By")),
+        "source_created_at": parse_source_datetime(r.get("Created On")),
+        "source_updated_at": parse_source_datetime(r.get("Updated On")),
+    }
+
+
 def contact_row(r: dict) -> dict:
     return {
         "contact_code": text(r.get("Contact ID")),
@@ -308,6 +352,37 @@ def main(argv: list[str]) -> int:
                              "without_personnel_contact": no_contact}
     if not dry:
         _upsert(db, "cmms_assignments", assignment_rows, "assignment_number")
+
+    # Scheduled work orders (their own CSV beside the Clean.xlsx folder)
+    swo_path = folder / "Scheduled-WOs.csv"
+    if not swo_path.exists():
+        swo_path = folder.parent / "Scheduled-WOs.csv"
+    if swo_path.exists():
+        import csv as _csv
+
+        with open(swo_path, newline="", encoding="utf-8-sig") as fh:
+            swo_raw = list(_csv.DictReader(fh))
+        name_by_id = {aid: desc for aid, desc, _parent in asset_index}
+        swo_rows, seen_numbers = [], set()
+        for r in swo_raw:
+            row = scheduled_wo_row(r)
+            if row["emaint_number"] is None or not row["description"]:
+                continue
+            if row["emaint_number"] in seen_numbers:
+                continue
+            seen_numbers.add(row["emaint_number"])
+            row["asset_id"] = match_asset(row["description"], asset_index)
+            row["asset_text"] = name_by_id.get(row["asset_id"])
+            swo_rows.append(row)
+        report["scheduled_work_orders"] = {
+            "rows": len(swo_rows),
+            "asset_matched": sum(1 for r in swo_rows if r["asset_id"] is not None),
+            "file": str(swo_path),
+        }
+        if not dry:
+            _upsert(db, "cmms_scheduled_work_orders", swo_rows, "emaint_number")
+    else:
+        report["scheduled_work_orders"] = {"found": False}
 
     print(json.dumps(report, indent=2, default=str))
     return 0
