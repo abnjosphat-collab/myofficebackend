@@ -1107,6 +1107,7 @@ def _xlsx_bytes(sheet_title: str, headers: list[tuple[str, int]], data_rows: lis
 
     wb = openpyxl.Workbook()
     ws = wb.active
+    assert ws is not None  # a fresh Workbook always has one active sheet
     ws.title = sheet_title[:31]
     ws.append([label for label, _width in headers])
     for cell in ws[1]:
