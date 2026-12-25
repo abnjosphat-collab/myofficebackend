@@ -350,3 +350,70 @@ def test_import_matching_by_email_name_and_work_order_text():
     picked = imp.match_asset("Southwell Winder - Weekly PM - Fitter", assets)
     assert picked == 2  # longest named asset wins over shorter fragments
     assert imp.match_asset("No machinery named here", assets) is None
+
+
+# --------------------------------------------------------------------------- #
+# XLSX exports
+# --------------------------------------------------------------------------- #
+def _xlsx_rows(resp):
+    import io
+
+    import openpyxl
+
+    assert resp.status_code == 200, resp.text[:300]
+    assert "spreadsheetml" in resp.headers["content-type"]
+    wb = openpyxl.load_workbook(io.BytesIO(resp.content), data_only=True)
+    ws = wb.active
+    return ws.title, [[c for c in row] for row in ws.iter_rows(values_only=True)]
+
+
+def test_export_assets_xlsx(monkeypatch):
+    client = _client(monkeypatch)
+    title, rows = _xlsx_rows(client.get("/api/cmms/export/assets.xlsx"))
+    assert title == "Assets"
+    assert rows[0][0] == "Asset ID"
+    assert len(rows) == 4  # header + 3 seeded assets
+    descriptions = {r[1] for r in rows[1:]}
+    assert descriptions == {"Primary Crusher", "Crusher Drive Motor", "Sump Pump"}
+
+
+def test_export_parts_xlsx_respects_search(monkeypatch):
+    client = _client(monkeypatch)
+    title, rows = _xlsx_rows(client.get("/api/cmms/export/parts.xlsx", params={"q": "MA760"}))
+    assert title == "Parts"
+    assert len(rows) == 2
+    assert rows[1][0] == "MA7600001"
+    assert rows[1][3] == "Yes"  # stock item
+
+
+def test_export_contacts_xlsx_merges_personnel_facts(monkeypatch):
+    client = _client(monkeypatch)
+    _title, rows = _xlsx_rows(client.get("/api/cmms/export/contacts.xlsx"))
+    assert len(rows) == 2
+    assert rows[0][6] == "Email"
+    assert rows[1][1] == "Pam Moyo"
+    assert rows[1][6] == "pam.moyo@dallaglio.co.zw"
+
+
+def test_export_assignments_xlsx_shows_asset_description(monkeypatch):
+    client = _client(monkeypatch)
+    _title, rows = _xlsx_rows(client.get("/api/cmms/export/assignments.xlsx"))
+    assert len(rows) == 2
+    assert rows[1][0] == 54
+    assert rows[1][2] == "Primary Crusher"
+
+
+def test_export_scheduled_xlsx_respects_matched_filter(monkeypatch):
+    client = _client(monkeypatch)
+    _title, rows = _xlsx_rows(client.get(
+        "/api/cmms/export/scheduled-work-orders.xlsx", params={"matched": "false"}
+    ))
+    assert len(rows) == 2
+    assert rows[1][1] == "Compressor Service every 4000hrs"
+
+
+def test_export_row_cap_refuses_oversized_download(monkeypatch):
+    monkeypatch.setattr(cmms_mod, "MAX_EXPORT_ROWS", 1)
+    client = _client(monkeypatch)
+    resp = client.get("/api/cmms/export/parts.xlsx")
+    assert resp.status_code == 413
