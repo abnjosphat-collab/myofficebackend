@@ -35,6 +35,7 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     "notifications": None,
     "lookup_lists": None,
     "photos": None,
+    "search": None,
     # Company data, one module each. Routers without their own page ride
     # with the page that calls them (schedules/emaint_import live in
     # maintenance, production/lubrication in the engineering report,
