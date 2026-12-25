@@ -1044,3 +1044,318 @@ async def delete_scheduled_work_order(swo_id: int,
         raise
     except Exception as e:
         raise server_error(e, "Deleting scheduled work order")
+
+
+# --------------------------------------------------------------------------- #
+# XLSX exports. Server-side generation over the same scoped/filtered reads as
+# the lists, paged through the database in batches so a 12k-row catalogue
+# export never becomes 12k rows of JSON to the browser. Bounded by a row cap:
+# narrow the filters instead of streaming an unbounded register.
+# --------------------------------------------------------------------------- #
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+MAX_EXPORT_ROWS = 50000
+EXPORT_BATCH = 500
+
+
+def _yn(value) -> str:
+    if value is None:
+        return ""
+    return "Yes" if value else "No"
+
+
+def _cell(row: dict, key: str, kind: str = "text"):
+    value = row.get(key)
+    if kind == "bool":
+        return _yn(value)
+    if value is None:
+        return ""
+    return value
+
+
+def _export_rows(table: str, columns: str, user: dict, *, q: str = "", q_cols: tuple[str, ...] = (),
+                 filters: Optional[dict[str, Any]] = None, order_col: str = "id",
+                 desc: bool = False, null_filters: tuple[str, ...] = (),
+                 not_null_filters: tuple[str, ...] = ()) -> list[dict]:
+    """Every row matching the list filters, fetched in bounded batches."""
+    total = _filtered(table, columns, user, q=q, q_cols=q_cols, filters=filters,
+                      count_only=True, null_filters=null_filters,
+                      not_null_filters=not_null_filters).execute().count or 0
+    if total > MAX_EXPORT_ROWS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The filtered register has {total} rows. Narrow the search or filters to download at most {MAX_EXPORT_ROWS} rows.",
+        )
+    rows: list[dict] = []
+    start = 0
+    while start < total:
+        query = _filtered(table, columns, user, q=q, q_cols=q_cols, filters=filters,
+                          null_filters=null_filters, not_null_filters=not_null_filters)
+        query = query.order(order_col, desc=desc).order("id", desc=False).range(
+            start, min(start + EXPORT_BATCH, total) - 1
+        )
+        rows.extend(_rows(query.execute()))
+        start += EXPORT_BATCH
+    return rows
+
+
+def _xlsx_bytes(sheet_title: str, headers: list[tuple[str, int]], data_rows: list[list]) -> bytes:
+    import io
+
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None  # a fresh Workbook always has one active sheet
+    ws.title = sheet_title[:31]
+    ws.append([label for label, _width in headers])
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF", size=10)
+        cell.fill = PatternFill("solid", fgColor="233B31")
+    for row in data_rows:
+        ws.append(row)
+    ws.freeze_panes = "A2"
+    if data_rows:
+        ws.auto_filter.ref = ws.dimensions
+    for idx, (_label, width) in enumerate(headers, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
+def _xlsx_response(filename: str, sheet_title: str, headers: list[tuple[str, int]],
+                   data_rows: list[list]):
+    from fastapi.responses import StreamingResponse
+
+    import io
+
+    return StreamingResponse(
+        io.BytesIO(_xlsx_bytes(sheet_title, headers, data_rows)),
+        media_type=XLSX_MIME,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _by_ids(table: str, columns: str, ids: list[int], user: dict) -> dict[int, dict]:
+    """Rows by id in bounded chunks, scope-checked as the table's list is."""
+    found: dict[int, dict] = {}
+    unique = sorted({i for i in ids if i is not None})
+    for i in range(0, len(unique), 200):
+        chunk = unique[i:i + 200]
+        query = apply_list_scope(
+            supabase.table(table).select(columns).in_("id", chunk), user, table, supabase
+        )
+        for row in _rows(query.execute()):
+            found[row["id"]] = row
+    return found
+
+
+ASSET_EXPORT_HEADERS = [
+    ("Asset ID", 18), ("Description", 42), ("Type", 10), ("Manufacturer", 20),
+    ("Model Number", 18), ("Criticality", 12), ("Department", 18), ("Parent Asset", 28),
+    ("Process Area", 13), ("Available Status", 18), ("Available For Service", 16),
+    ("Planned Production Time", 18), ("Drive Size", 12), ("Linked Equipment ID", 17),
+    ("Section", 14), ("eMaint Number", 14),
+]
+PART_EXPORT_HEADERS = [
+    ("Part Number", 17), ("Description", 46), ("Unit of Measure", 13), ("Stock Item", 12),
+    ("Critical", 10), ("Include in Reorder", 15), ("Disable Part Adjustments", 18),
+    ("Stock Site", 14), ("Stock Code", 16), ("eMaint Number", 14),
+]
+CONTACT_EXPORT_HEADERS = [
+    ("Mine Number", 14), ("Name", 26), ("Designation", 24), ("Department", 18),
+    ("Section", 16), ("Phone", 20), ("Email", 30), ("Contact Code", 14),
+    ("CMMS Category", 20), ("Company", 18), ("Calendar", 14), ("eMaint Number", 14),
+]
+ASSIGNMENT_EXPORT_HEADERS = [
+    ("Assignment Number", 16), ("Work Order", 46), ("Asset", 34), ("Person (mine no.)", 16),
+    ("Window From", 20), ("Window To", 20), ("Status", 16), ("Status Code", 12),
+]
+SCHEDULED_EXPORT_HEADERS = [
+    ("eMaint Number", 14), ("Description", 46), ("Task", 40), ("Type", 9),
+    ("Enabled", 10), ("Interval", 13), ("Interval Amount", 15), ("Asset", 34),
+    ("Has Projections", 14), ("Projection", 16), ("Suppression Days", 15),
+    ("Populate Child Assets", 16), ("Copy Custom Fields", 15), ("Shadow", 10),
+    ("Lead Time", 12), ("Align Based On", 16), ("Start Time", 16),
+]
+
+
+@router.get("/export/assets.xlsx")
+async def export_assets(q: str = Query(""), asset_type: Optional[str] = Query(None),
+                        available_status: Optional[str] = Query(None),
+                        department: Optional[str] = Query(None),
+                        criticality: Optional[str] = Query(None),
+                        parent_asset_id: Optional[int] = Query(None),
+                        current_user: dict = Depends(get_current_user)):
+    """Download the filtered CMMS assets as XLSX (same filters as the list)."""
+    def run():
+        rows = _export_rows(
+            "cmms_assets", ASSET_COLUMNS, current_user, q=q,
+            q_cols=("asset_code", "description", "model_number", "manufacturer"),
+            filters={"asset_type": asset_type, "available_status": available_status,
+                     "department": department, "criticality": criticality,
+                     "parent_asset_id": parent_asset_id},
+            order_col="description",
+        )
+        data = [[
+            _cell(r, "asset_code"), _cell(r, "description"), _cell(r, "asset_type"),
+            _cell(r, "manufacturer"), _cell(r, "model_number"), _cell(r, "criticality"),
+            _cell(r, "department"), _cell(r, "parent_asset_text"), _cell(r, "process_area"),
+            _cell(r, "available_status"), _cell(r, "available_for_service", "bool"),
+            _cell(r, "planned_production_time"), _cell(r, "drive_size"),
+            _cell(r, "equipment_id"), _cell(r, "section"), _cell(r, "emaint_number", "num"),
+        ] for r in rows]
+        return _xlsx_response("cmms-assets.xlsx", "Assets", ASSET_EXPORT_HEADERS, data)
+
+    try:
+        return await run_in_threadpool(run)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Downloading CMMS assets")
+
+
+@router.get("/export/parts.xlsx")
+async def export_parts(q: str = Query(""), critical: Optional[bool] = Query(None),
+                       stock_item: Optional[bool] = Query(None),
+                       current_user: dict = Depends(get_current_user)):
+    """Download the filtered CMMS parts catalogue as XLSX."""
+    def run():
+        rows = _export_rows(
+            "cmms_parts", PART_COLUMNS, current_user, q=q,
+            q_cols=("part_number", "description", "stock_code"),
+            filters={"critical": critical, "stock_item": stock_item},
+            order_col="description",
+        )
+        data = [[
+            _cell(r, "part_number"), _cell(r, "description"), _cell(r, "unit_of_measure"),
+            _cell(r, "stock_item", "bool"), _cell(r, "critical", "bool"),
+            _cell(r, "include_in_reorder", "bool"), _cell(r, "disable_part_adjustments", "bool"),
+            _cell(r, "stocksite"), _cell(r, "stock_code"), _cell(r, "emaint_number", "num"),
+        ] for r in rows]
+        return _xlsx_response("cmms-parts.xlsx", "Parts", PART_EXPORT_HEADERS, data)
+
+    try:
+        return await run_in_threadpool(run)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Downloading CMMS parts")
+
+
+@router.get("/export/contacts.xlsx")
+async def export_contacts(q: str = Query(""),
+                          current_user: dict = Depends(get_current_user)):
+    """Download CMMS contacts as XLSX with live personnel facts merged in."""
+    def run():
+        rows = _export_rows(
+            "cmms_contacts", CONTACT_COLUMNS, current_user, q=q,
+            q_cols=("employee_id", "contact_code", "category", "company"),
+            order_col="id",
+        )
+        people = _by_ids("employees", EMPLOYEE_COLUMNS,
+                         [r["employee_db_id"] for r in rows], current_user)
+        data = []
+        for r in rows:
+            emp = people.get(r["employee_db_id"]) or {}
+            name = " ".join(p for p in (emp.get("first_name"), emp.get("last_name")) if p)
+            data.append([
+                emp.get("employee_id") or r.get("employee_id") or "", name,
+                _cell(emp, "designation"), _cell(emp, "department"), _cell(emp, "section"),
+                _cell(emp, "phone"), _cell(emp, "email"),
+                _cell(r, "contact_code"), _cell(r, "category"), _cell(r, "company"),
+                _cell(r, "calendar"), _cell(r, "emaint_number", "num"),
+            ])
+        return _xlsx_response("cmms-contacts.xlsx", "Contacts", CONTACT_EXPORT_HEADERS, data)
+
+    try:
+        return await run_in_threadpool(run)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Downloading CMMS contacts")
+
+
+@router.get("/export/assignments.xlsx")
+async def export_assignments(q: str = Query(""), assignment_status: Optional[str] = Query(None),
+                             asset_id: Optional[int] = Query(None),
+                             contact_id: Optional[int] = Query(None),
+                             employee_db_id: Optional[int] = Query(None),
+                             current_user: dict = Depends(get_current_user)):
+    """Download the filtered CMMS assignments as XLSX."""
+    def run():
+        rows = _export_rows(
+            "cmms_assignments", ASSIGNMENT_COLUMNS, current_user, q=q,
+            q_cols=("work_order_text", "asset_text", "employee_id", "assignment_status"),
+            filters={"assignment_status": assignment_status, "asset_id": asset_id,
+                     "contact_id": contact_id, "employee_db_id": employee_db_id},
+            order_col="starts_at", desc=True,
+        )
+        assets = _by_ids("cmms_assets", "id,description,asset_code",
+                         [r["asset_id"] for r in rows if r.get("asset_id")], current_user)
+        data = []
+        for r in rows:
+            asset = assets.get(r.get("asset_id") or 0)
+            data.append([
+                _cell(r, "assignment_number", "num"), _cell(r, "work_order_text"),
+                (asset.get("description") if asset else "") or _cell(r, "asset_text"),
+                _cell(r, "employee_id"), _cell(r, "starts_at"), _cell(r, "ends_at"),
+                _cell(r, "assignment_status"), _cell(r, "status_code"),
+            ])
+        return _xlsx_response("cmms-assignments.xlsx", "Assignments", ASSIGNMENT_EXPORT_HEADERS, data)
+
+    try:
+        return await run_in_threadpool(run)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Downloading CMMS assignments")
+
+
+@router.get("/export/scheduled-work-orders.xlsx")
+async def export_scheduled_work_orders(q: str = Query(""), enabled: Optional[bool] = Query(None),
+                                       schedule_interval: Optional[str] = Query(None),
+                                       asset_id: Optional[int] = Query(None),
+                                       matched: Optional[str] = Query(None),
+                                       current_user: dict = Depends(get_current_user)):
+    """Download the filtered scheduled work orders as XLSX."""
+    def run():
+        null_filters = ("asset_id",) if matched == "false" else ()
+        not_null_filters = ("asset_id",) if matched == "true" else ()
+        rows = _export_rows(
+            "cmms_scheduled_work_orders", SCHEDULED_COLUMNS, current_user, q=q,
+            q_cols=("description", "task_text", "asset_text"),
+            filters={"enabled": enabled, "schedule_interval": schedule_interval,
+                     "asset_id": asset_id},
+            order_col="description",
+            null_filters=null_filters, not_null_filters=not_null_filters,
+        )
+        assets = _by_ids("cmms_assets", "id,description,asset_code",
+                         [r["asset_id"] for r in rows if r.get("asset_id")], current_user)
+        data = []
+        for r in rows:
+            asset = assets.get(r.get("asset_id") or 0)
+            projection = " ".join(
+                p for p in (r.get("projection_length"), r.get("projection_interval")) if p
+            )
+            data.append([
+                _cell(r, "emaint_number", "num"), _cell(r, "description"), _cell(r, "task_text"),
+                _cell(r, "type_code"), _cell(r, "enabled", "bool"), _cell(r, "schedule_interval"),
+                _cell(r, "schedule_interval_amount"),
+                (asset.get("description") if asset else "") or _cell(r, "asset_text"),
+                _cell(r, "has_projections", "bool"), projection, _cell(r, "suppression_days"),
+                _cell(r, "populate_children_assets", "bool"), _cell(r, "copy_custom_fields", "bool"),
+                _cell(r, "is_shadow", "bool"), _cell(r, "lead_time"), _cell(r, "align_based_on"),
+                _cell(r, "start_time"),
+            ])
+        return _xlsx_response("cmms-scheduled-work-orders.xlsx", "Scheduled WOs",
+                              SCHEDULED_EXPORT_HEADERS, data)
+
+    try:
+        return await run_in_threadpool(run)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Downloading scheduled work orders")
