@@ -1,0 +1,146 @@
+# app/routers/search.py — the shell search's entity groups: people, equipment
+# and documents matching one term, bounded per group. Read-only; every group
+# honours the viewer's scope exactly as its own register does, so the shell
+# search can never leak a row the register itself would hide.
+from typing import cast
+from fastapi import APIRouter, Depends, Query
+from starlette.concurrency import run_in_threadpool
+
+from app.auth import get_current_user
+from app.errors import server_error
+from app.scope import apply_list_scope, load_scope_subtree_ids, viewer_scope
+from app.supabase_client import supabase
+
+router = APIRouter()
+
+GROUP_LIMIT = 6
+
+
+def _term(q: str) -> str:
+    """The search term, stripped of PostgREST filter syntax.
+
+    Args:
+        q: Raw query text from the shell search box.
+
+    Returns:
+        The term safe to embed in ilike/or_ filters (alphanumerics, spaces
+        and hyphens only), or "" when nothing usable remains.
+    """
+    cleaned = "".join(c for c in q if c.isalnum() or c in " -")
+    return " ".join(cleaned.split()).strip()
+
+
+def _people(term: str, user: dict) -> list[dict]:
+    """Active people matching the term, scoped as the personnel register is.
+
+    Args:
+        term: Cleaned search term (see _term).
+        user: The signed-in viewer (scope source).
+
+    Returns:
+        Up to GROUP_LIMIT hits with label/sublabel for the shell search.
+    """
+    query = (
+        supabase.table("employees")
+        .select("id,employee_id,first_name,last_name,designation,archived")
+        .or_(f"first_name.ilike.%{term}%,last_name.ilike.%{term}%,employee_id.ilike.%{term}%")
+        .order("last_name", desc=False)
+        .order("first_name", desc=False)
+        .limit(GROUP_LIMIT * 2)
+    )
+    query = apply_list_scope(query, user, "employees")
+    rows = cast(list[dict], query.execute().data or [])
+    out: list[dict] = []
+    for row in rows:
+        if row.get("archived") is True:
+            continue
+        label = " ".join(p for p in [row.get("first_name"), row.get("last_name")] if p).strip()
+        bits = [b for b in [row.get("employee_id"), row.get("designation")] if b]
+        out.append({"id": row.get("id"), "label": label, "sublabel": " · ".join(bits)})
+        if len(out) >= GROUP_LIMIT:
+            break
+    return out
+
+
+def _equipment(term: str, user: dict) -> list[dict]:
+    """Equipment matching the term, scoped as the equipment register is.
+
+    Args:
+        term: Cleaned search term (see _term).
+        user: The signed-in viewer (scope source).
+
+    Returns:
+        Up to GROUP_LIMIT hits with label/sublabel for the shell search.
+    """
+    query = (
+        supabase.table("equipment")
+        .select("id,equipment_id,name,location,status")
+        .or_(f"name.ilike.%{term}%,equipment_id.ilike.%{term}%")
+        .order("name", desc=False)
+        .limit(GROUP_LIMIT)
+    )
+    query = apply_list_scope(query, user, "equipment")
+    rows = cast(list[dict], query.execute().data or [])
+    out: list[dict] = []
+    for row in rows:
+        bits = [b for b in [row.get("equipment_id"), row.get("status")] if b]
+        out.append({"id": row.get("id"), "label": row.get("name") or "", "sublabel": " · ".join(bits)})
+    return out
+
+
+def _documents(term: str, user: dict) -> list[dict]:
+    """Live documents matching the term, scoped to the viewer's folder subtree.
+
+    Args:
+        term: Cleaned search term (see _term).
+        user: The signed-in viewer (scope source).
+
+    Returns:
+        Up to GROUP_LIMIT hits with label/sublabel for the shell search.
+    """
+    query = (
+        supabase.table("documents")
+        .select("id,name,ext,file_type,folder_ref")
+        .is_("deleted_at", "null")
+        .ilike("name", f"%{term}%")
+        .order("name", desc=False)
+        .limit(GROUP_LIMIT)
+    )
+    scope = viewer_scope(user)
+    if scope is not None:
+        folder_ids = load_scope_subtree_ids(supabase, scope)
+        if not folder_ids:
+            return []
+        query = query.in_("folder_ref", folder_ids)
+    rows = cast(list[dict], query.execute().data or [])
+    out: list[dict] = []
+    for row in rows:
+        kind = (row.get("ext") or row.get("file_type") or "Document").upper()
+        out.append({"id": row.get("id"), "label": row.get("name") or "", "sublabel": kind})
+    return out
+
+
+def _run(term: str, user: dict) -> dict:
+    """All three groups for one term (runs in the threadpool)."""
+    return {
+        "people": _people(term, user),
+        "equipment": _equipment(term, user),
+        "documents": _documents(term, user),
+    }
+
+
+@router.get("")
+async def entity_search(q: str = Query(""), current_user: dict = Depends(get_current_user)):
+    """Bounded entity search for the shell search box.
+
+    Returns up to GROUP_LIMIT people, equipment items and documents matching
+    `q`, each scoped as its own register scopes them. Terms under two usable
+    characters return empty groups (the client does not call with less).
+    """
+    try:
+        term = _term(q)
+        if len(term) < 2:
+            return {"people": [], "equipment": [], "documents": []}
+        return await run_in_threadpool(_run, term, current_user)
+    except Exception as e:
+        raise server_error(e, "Searching")

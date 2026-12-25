@@ -273,6 +273,7 @@ for _name, _prefix, _tags, _key in [
     ("notices", "/api/notices", ["Notices"], "noticeboard"),
     ("availability", "/api", ["Availability"], None),
     ("employees", "/api/employees", ["Employees"], None),
+    ("search", "/api/search", ["Search"], None),
     ("admin", None, None, None),
     ("timesheets", "/api/timesheets", ["Timesheets"], None),
     ("nec_timesheet_import", "/api/nec-timesheet-import", ["NEC Timesheet Import"], None),
