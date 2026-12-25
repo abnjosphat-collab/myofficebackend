@@ -282,6 +282,7 @@ for _name, _prefix, _tags, _key in [
     ("schedules", "/api/schedules", ["Schedules"], None),
     ("equipment", "/api/equipment", ["Equipment"], None),
     ("maintenance", "/api/maintenance", ["Maintenance"], None),
+    ("cmms", "/api/cmms", ["CMMS"], None),
     ("issues", "/api/issues", ["Stock Issues"], None),
     ("tools_workspace", "/api/tools-workspace", ["Tools Workspace Prototype"], None),
     ("tools_workspace_set_types", "/api/tools-workspace", ["Tools Workspace Prototype"], "tools_workspace_set_types"),

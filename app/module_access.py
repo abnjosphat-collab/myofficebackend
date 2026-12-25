@@ -74,6 +74,7 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     "schedules": "/maintenance",
     "equipment": "/equipment",
     "maintenance": "/maintenance",
+    "cmms": "/cmms/assets",
     "emaint_import": "/maintenance",
     "issues": "/issues",
     "tools_workspace": "/tools",

@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 AUDITED_TABLES = frozenset({
     "overtime", "leaves", "timesheets", "artisan_timesheets", "employees", "ppe_records",
     "stock_issues", "requisitions", "requisition_items", "drivers", "training_certifications",
+    "cmms_assets", "cmms_parts", "cmms_asset_parts", "cmms_contacts", "cmms_assignments",
+    "cmms_scheduled_work_orders",
 })
 
 _SKIP_FIELDS = frozenset({"approval_signature", "signature", "password", "token"})
