@@ -98,6 +98,19 @@ TABLES: dict[str, dict[str, Any]] = {
     # equipment. lube_records (history) inherit their schedule instead.
     "lube_schedules": {"rule": "section", "column": "section"},
     "lube_records": {"rule": "inherits", "parent": "lube_schedules", "via": "schedule_id"},
+    # -- CMMS (eMaint registers, 25 Dec 2026) --------------------------------
+    # Assets carry the section of their matched equipment row (blank until
+    # matched, so scoped viewers fail closed on unlinked assets). Parts are a
+    # mine-wide catalogue: blank section is open to every scoped viewer.
+    # Contacts and assignments go through their person, like leaves.
+    "cmms_assets": {"rule": "section", "column": "section"},
+    "cmms_parts": {"rule": "section", "column": "section",
+                   "open_values": ["General", None, ""]},
+    "cmms_asset_parts": {"rule": "inherits", "parent": "cmms_assets", "via": "asset_id"},
+    "cmms_contacts": {"rule": "person", "column": "employee_db_id", "id_kind": "db",
+                      "column2": "employee_id", "id_kind2": "register"},
+    "cmms_assignments": {"rule": "person", "column": "employee_db_id", "id_kind": "db",
+                         "column2": "employee_id", "id_kind2": "register"},
     # -- documents subtree (Batch 5) ---------------------------------------
     # Visible iff at or under the scope's root folder: the top-level folder
     # named for the scope. Unfiled rows (NULL link) are hidden from scoped
