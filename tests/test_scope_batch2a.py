@@ -20,6 +20,14 @@ def _predicates(client):
     return [c for c in client.scope_calls if c[0] in ("eq", "in")]
 
 
+def _signer_designation(_db, user):
+    # Approval now also needs an eligible personnel designation (signature
+    # levels); the harness managers resolve as foremen, the plain scoped
+    # user stays unlinked — eligibility itself is covered in
+    # test_signature_levels.py, here it is just the precondition.
+    return "Foreman" if (user or {}).get("email") in ("sm@example.com", "admin@example.com") else None
+
+
 # ─── overtime ──────────────────────────────────────────────────────────────
 
 def _ot_store():
@@ -35,6 +43,7 @@ def _ot_store():
 def ot_client(monkeypatch):
     import app.routers.overtime as mod
     monkeypatch.setattr(mod, "_employee_link_available", lambda: False)
+    monkeypatch.setattr(mod, "resolve_designation", _signer_designation)
     return mount_router(monkeypatch, mod, "/api/overtime", _ot_store())
 
 
@@ -273,15 +282,18 @@ def _leave_store():
 @pytest.fixture
 def leave_client(monkeypatch):
     import app.routers.leaves as mod
+    monkeypatch.setattr(mod, "resolve_designation", _signer_designation)
     return mount_router(monkeypatch, mod, "/api/leaves", _leave_store())
 
 
 def test_leaves_scoped_single_and_update_are_404(leave_client):
     leave_client.as_user(SCOPED)
     assert leave_client.get("/api/leaves/12").status_code == 404
-    # Approve/reject is manager-gated on the body's status value (row-independent,
-    # so no leak); a scoped manager reaching the row itself gets 404.
-    assert leave_client.patch("/api/leaves/12", json={"status": "approved"}).status_code == 403
+    # Approving signs a signature level (designation-gated in the handler), but
+    # row visibility is asserted first: an invisible row is 404 for everyone,
+    # while an unlinked signer on a visible row is 403.
+    assert leave_client.patch("/api/leaves/12", json={"status": "approved"}).status_code == 404
+    assert leave_client.patch("/api/leaves/11", json={"status": "approved"}).status_code == 403
     leave_client.as_user(SCOPED_MGR)
     assert leave_client.patch("/api/leaves/12", json={"status": "approved"}).status_code == 404
     assert leave_client.scope_store["leaves"][1]["status"] == "pending"

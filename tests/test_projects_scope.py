@@ -309,6 +309,9 @@ EXEMPT_READS = {
         "only runs from apply_import, which 403s scoped callers first",
     ("app/nec_import/apply_runner.py", "timesheets"):
         "only runs from apply_import, which 403s scoped callers first",
+    ("app/signature_levels.py", "employees"):
+        "the signer's own designation by exact email or unique full name; "
+        "no register enumeration, and a designation is never served to clients",
 }
 
 

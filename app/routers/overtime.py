@@ -10,6 +10,7 @@ from app.clock import now_harare
 from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, future_time_message, neighbour_dates
 from app.audit import decision_stamp, has_columns
 from app.leave_conflicts import conflict_message as leave_conflict_message, overlapping_leave
+from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, level_fields, next_level, resolve_designation
 from app.concurrency import assert_unchanged, touch
 from app.db_helpers import get_or_404
 from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, person_ids_for, row_visible, stamp_create, viewer_scope
@@ -218,6 +219,11 @@ def _employee_link_available() -> bool:
     return has_columns(supabase, "overtime", ("employee_db_id",))
 
 
+def _levels_enabled() -> bool:
+    """Whether the signature-level columns exist yet (legacy single-step signing until they do)."""
+    return has_columns(supabase, "overtime", SIG_COLUMNS)
+
+
 def _link_columns(columns: str) -> str:
     return columns + ",employee_db_id" if _employee_link_available() else columns
 
@@ -241,6 +247,11 @@ def _get_overtime(status, overtime_type, employee_id, current_user, start_date, 
         columns = _LIST_COLUMNS + (",employee_db_id" if linked else "")
         if has_columns(supabase, "overtime", decisions):
             columns += "," + ",".join(decisions)
+        # Signature level stamps ride along in lists (names/times only — the
+        # drawn signature images stay detail-only, as approval_signature does).
+        sig_stamps = tuple(c for c in SIG_COLUMNS if not c.endswith("_signature"))
+        if has_columns(supabase, "overtime", sig_stamps):
+            columns += "," + ",".join(sig_stamps)
 
         def _build_query():
             q = supabase.table("overtime").select(columns)
@@ -450,56 +461,88 @@ async def bulk_update_overtime_status(
     authorization: Optional[str] = Header(None),
     current_user: dict = Depends(get_current_user),
 ):
+    levels_on = body.status == "approved" and _levels_enabled()
     await require_role_if_status_in(
-        body.status, {'approved', 'rejected'}, 'manager', authorization, context="Bulk approval action",
+        body.status, {'rejected'} if levels_on else {'approved', 'rejected'}, 'manager', authorization, context="Bulk approval action",
     )
-    return await run_in_threadpool(_bulk_update_overtime_status, body, current_user)
+    return await run_in_threadpool(_bulk_update_overtime_status, body, current_user, levels_on)
 
 
-def _bulk_update_overtime_status(body: BulkStatusUpdate, current_user: dict):
+def _bulk_update_overtime_status(body: BulkStatusUpdate, current_user: dict, levels_on: bool = False):
     """Apply audited bulk decisions in a worker after authorization."""
     try:
         ids = list(dict.fromkeys(body.ids))
         requested = len(ids)
         person_ids = person_ids_for(supabase, current_user) if viewer_scope(current_user) is not None else None
+        cols = "id,employee_id,status,date,start_time,end_time"
+        if levels_on:
+            cols += ",sig_level_1_by,sig_level_2_by,sig_level_3_by"
         targets = rows(
             supabase.table("overtime")
-            .select(_link_columns("id,employee_id,status,date,start_time,end_time"))
+            .select(_link_columns(cols))
             .in_("id", ids)
             .execute()
         ) if ids else []
         if person_ids is not None:
             targets = [t for t in targets if row_visible(current_user, "overtime", t, supabase, person_ids)]
-        # Approving may sign a previously rejected request again (the single-record
-        # PATCH already allows it for a manager); rejecting stays pending-only.
-        # A rejected row clashing with another live request is left out and
-        # counted as failed, mirroring the single-record reopen check.
-        eligible: List[Any] = []
-        for t in targets:
-            st = str(t.get("status") or "pending").lower()
-            if st == "pending":
-                eligible.append(t["id"])
-            elif st == "rejected" and body.status == "approved":
-                clash = _overlapping_request(
-                    t.get("employee_id"), t.get("date"), t.get("start_time"), t.get("end_time"),
-                    ignore_id=t["id"], employee_db_id=t.get("employee_db_id"),
-                )
-                if not clash:
-                    eligible.append(t["id"])
-        data_to_update: Dict[str, Any] = {"status": body.status, **decision_stamp(body.status, current_user)}
-        if body.status == 'approved' and body.approval_signature is not None:
-            data_to_update['approval_signature'] = body.approval_signature
-
-        if eligible:
-            query = supabase.table("overtime").update(data_to_update).in_("id", eligible)
-            if body.status == 'approved':
-                query = query.in_("status", ["pending", "rejected"])
-            else:
-                query = query.eq("status", "pending")
-            response = query.execute()
-            updated = [_overtime_row(row) for row in rows(response)]
+        updated: List[Dict[str, Any]] = []
+        if levels_on:
+            # Each row advances by its next unsigned level; the signer must be
+            # eligible for that row's level. A rejected row clashing with
+            # another live request is left out, counted failed.
+            designation = resolve_designation(supabase, current_user)
+            groups: Dict[int, List[Any]] = {}
+            for t in targets:
+                st = str(t.get("status") or "pending").lower()
+                if st not in ("pending", "rejected"):
+                    continue
+                lvl = next_level(t)
+                if lvl is None or designation is None or not can_sign(lvl, designation):
+                    continue
+                if st == "rejected":
+                    clash = _overlapping_request(
+                        t.get("employee_id"), t.get("date"), t.get("start_time"), t.get("end_time"),
+                        ignore_id=t["id"], employee_db_id=t.get("employee_db_id"),
+                    )
+                    if clash:
+                        continue
+                groups.setdefault(lvl, []).append(t["id"])
+            for lvl, gids in groups.items():
+                payload: Dict[str, Any] = {
+                    "status": "approved" if lvl == 3 else "pending",
+                    **level_fields(lvl, current_user, body.approval_signature),
+                }
+                if lvl == 3:
+                    payload.update(decision_stamp("approved", current_user))
+                    if body.approval_signature is not None:
+                        payload['approval_signature'] = body.approval_signature
+                resp = supabase.table("overtime").update(payload).in_("id", gids).in_("status", ["pending", "rejected"]).execute()
+                updated.extend(_overtime_row(row) for row in rows(resp))
         else:
-            updated = []
+            eligible: List[Any] = []
+            for t in targets:
+                st = str(t.get("status") or "pending").lower()
+                if st == "pending":
+                    eligible.append(t["id"])
+                elif st == "rejected" and body.status == "approved":
+                    clash = _overlapping_request(
+                        t.get("employee_id"), t.get("date"), t.get("start_time"), t.get("end_time"),
+                        ignore_id=t["id"], employee_db_id=t.get("employee_db_id"),
+                    )
+                    if not clash:
+                        eligible.append(t["id"])
+            data_to_update: Dict[str, Any] = {"status": body.status, **decision_stamp(body.status, current_user)}
+            if body.status == 'approved' and body.approval_signature is not None:
+                data_to_update['approval_signature'] = body.approval_signature
+
+            if eligible:
+                query = supabase.table("overtime").update(data_to_update).in_("id", eligible)
+                if body.status == 'approved':
+                    query = query.in_("status", ["pending", "rejected"])
+                else:
+                    query = query.eq("status", "pending")
+                response = query.execute()
+                updated = [_overtime_row(row) for row in rows(response)]
         succeeded = len(updated)
         failed = max(0, requested - succeeded)
         return BulkStatusResponse(succeeded=succeeded, failed=failed, updated=updated)
@@ -585,8 +628,13 @@ async def bulk_edit_overtime(
 # PATCH update overtime
 @router.patch("/{overtime_id}")
 async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorization: Optional[str] = Header(None), current_user: dict = Depends(get_current_user)):
-    # Any edit requires a signed-in user (current_user); lifecycle fields require manager+.
-    await require_role_if_status_in(updated.status, {'approved', 'rejected'}, 'manager', authorization, context="Approval action")
+    # Any edit requires a signed-in user (current_user). Rejecting requires
+    # manager+; approving signs the next signature level and is governed by
+    # designation eligibility (app/signature_levels.py), checked below.
+    levels_on = _levels_enabled()
+    await require_role_if_status_in(
+        updated.status, {'rejected'} if levels_on else {'approved', 'rejected'}, 'manager', authorization, context="Approval action",
+    )
     try:
         logger.info(f"Updating overtime {overtime_id}")
         
@@ -603,14 +651,33 @@ async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorizati
             if (data_to_update.pop("employee_id") or "") != (existing_row.get("employee_id") or ""):
                 raise HTTPException(422, detail="The employee link on this overtime request cannot be changed.")
 
+        # A level signing: status='approved' signs the next unsigned level and
+        # only the level-3 signing lands the request on 'approved'; interim
+        # signings stay 'pending' with their stamps on the record.
+        signing_level: Optional[int] = None
+        if levels_on and str(data_to_update.get('status') or '').lower() == 'approved':
+            signing_level = next_level(existing_row)
+            if signing_level is None:
+                raise HTTPException(status_code=409, detail="This overtime request already has all three signatures.")
+            designation = await run_in_threadpool(resolve_designation, supabase, current_user)
+            check_level_eligible(designation, signing_level)
+            drawn_signature = data_to_update.get('approval_signature')
+            data_to_update['status'] = 'approved' if signing_level == 3 else 'pending'
+            data_to_update.update(level_fields(signing_level, current_user, drawn_signature))
+            if signing_level < 3:
+                data_to_update.pop('approval_signature', None)
+
         existing_status = (existing_row.get("status") or "pending").lower()
-        if existing_status in _OT_LOCKED_STATUSES and data_to_update:
+        if existing_status in _OT_LOCKED_STATUSES and data_to_update and signing_level is None:
             await require_role("manager")(authorization)
 
         # The approver and the time are the server's to set (from the session); only the status and the drawn signature
-        # come from the browser, and both need a manager.
+        # come from the browser, and both need a manager — unless this save is a level signing, whose eligibility
+        # was just checked against the signer's designation above.
         _OT_LIFECYCLE_FIELDS = frozenset({'status', 'approval_signature'})
-        if _OT_LIFECYCLE_FIELDS.intersection(data_to_update):
+        if signing_level is not None:
+            pass
+        elif _OT_LIFECYCLE_FIELDS.intersection(data_to_update):
             status_val = data_to_update.get('status')
             if status_val is not None and status_val not in ('approved', 'rejected'):
                 await require_role('manager')(authorization)

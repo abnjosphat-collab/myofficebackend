@@ -16,6 +16,7 @@ class TaskEventCreate(BaseModel):
     task_type: str = "task"
     event_date: Optional[str] = None
     due_date: Optional[str] = None
+    reminder_at: Optional[str] = None
     responsible_people: Optional[List[str]] = None
     priority: str = "Medium"
 
@@ -26,6 +27,7 @@ class TaskEventUpdate(BaseModel):
     task_type: Optional[str] = None
     event_date: Optional[str] = None
     due_date: Optional[str] = None
+    reminder_at: Optional[str] = None
     responsible_people: Optional[List[str]] = None
     priority: Optional[str] = None
     status: Optional[str] = None
@@ -40,6 +42,37 @@ router = CrudRouter(
     filters={"status": "status", "task_type": "task_type"},
     not_found="Task/event not found",
 ).router
+
+
+# ─── Due reminders ──────────────────────────────────────────────────────────
+# The shell's alarm watcher (components/app-shell/ReminderAlarm.tsx) polls this
+# on a short tick while a manager's tab is open. Bounded and cheap: only pending
+# items whose reminder time has arrived inside a two-hour catch-up window (plus
+# a minute ahead for clock skew), id/title/time only. A database that has not
+# run the reminder migration yet answers empty rather than erroring the watcher.
+
+from datetime import datetime, timedelta, timezone
+
+
+@router.get("/due-reminders", dependencies=[Depends(get_current_user)])
+async def due_reminders():
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(hours=2)).isoformat()
+    until = (now + timedelta(seconds=60)).isoformat()
+    try:
+        r = (
+            supabase.table("tasks_events")
+            .select("id,title,reminder_at,status")
+            .eq("status", "pending")
+            .gte("reminder_at", since)
+            .lte("reminder_at", until)
+            .order("reminder_at")
+            .limit(20)
+            .execute()
+        )
+    except Exception:
+        return []
+    return r.data or []
 
 
 # ─── Progress comments ──────────────────────────────────────────────────────

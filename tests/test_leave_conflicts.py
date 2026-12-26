@@ -195,8 +195,9 @@ async def test_reopening_a_rejected_leave_that_now_overlaps_is_refused(fake, mon
 
 
 async def test_approval_is_stamped_from_the_session_when_the_columns_exist(fake, monkeypatch):
-    existing = {"id": 5, "employee_id": "PM486", "start_date": "2026-03-10", "end_date": "2026-03-12", "status": "pending", "updated_at": "2026-10-19T08:00:00+00:00"}
+    existing = {"id": 5, "employee_id": "PM486", "start_date": "2026-03-10", "end_date": "2026-03-12", "status": "pending", "updated_at": "2026-10-19T08:00:00+00:00", "sig_level_1_by": "Foreman One", "sig_level_2_by": "Section Head"}
     f = fake(existing=[existing])
+    monkeypatch.setattr(leaves_mod, "resolve_designation", lambda *a, **k: "Engineering Manager")
 
     async def allow(authorization):
         return USER
@@ -211,6 +212,7 @@ async def test_approval_is_stamped_from_the_session_when_the_columns_exist(fake,
 async def test_approval_still_works_before_the_columns_exist(fake, monkeypatch):
     existing = {"id": 5, "employee_id": "PM486", "start_date": "2026-03-10", "end_date": "2026-03-12", "status": "pending"}
     f = fake(existing=[existing], has_decision_columns=False)
+    monkeypatch.setattr(leaves_mod, "_levels_enabled", lambda: False)
 
     async def allow(authorization):
         return USER
@@ -223,7 +225,9 @@ async def test_approval_still_works_before_the_columns_exist(fake, monkeypatch):
 
 
 async def test_bulk_approval_is_stamped_from_the_session(fake, monkeypatch):
-    f = fake(existing=[row(1), row(2)])
+    signed12 = {"sig_level_1_by": "Foreman One", "sig_level_2_by": "Section Head"}
+    f = fake(existing=[{**row(1), **signed12}, {**row(2), **signed12}])
+    monkeypatch.setattr(leaves_mod, "resolve_designation", lambda *a, **k: "Engineering Manager")
 
     async def allow(authorization):
         return USER
