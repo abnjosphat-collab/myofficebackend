@@ -97,3 +97,23 @@ def test_resolve_no_match_fails_closed():
     db = _DB([{"first_name": "Jane", "last_name": "Doe", "designation": "Foreman"}])
     assert resolve_designation(db, {"email": "j@x.com", "name": "John Smith"}) is None
     assert resolve_designation(db, {}) is None
+
+
+# ─── GET /api/signatures/my-levels (the caller's own signable levels) ───────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("designation,levels", [
+    ("Winder Technician", [1]),
+    ("Foreman", [1, 2]),
+    ("Graduate Trainee", [2]),
+    ("Planning Superintendent", [2, 3]),
+    ("Engineering Manager", [3]),
+    ("Clerk", []),
+    (None, []),
+])
+async def test_my_signature_levels(monkeypatch, designation, levels):
+    import app.routers.signatures as sig
+
+    monkeypatch.setattr(sig, "resolve_designation", lambda *a, **k: designation)
+    result = await sig.my_signature_levels(user={"user_id": "u1", "email": "u@x.com"})
+    assert result == {"designation": designation, "levels": levels}
