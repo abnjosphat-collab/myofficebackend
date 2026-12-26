@@ -250,9 +250,9 @@ async def unlink_employee(
         profile = _load_profile(user_id)
         email = _norm_email(profile.get("email"))
         if email:
-            holders = (
+            holders: list[Any] = list((
                 supabase.table("employees").select("id").ilike("email", email).execute()
-            ).data or []
+            ).data or [])
             for holder in holders:
                 supabase.table("employees").update({"email": None}).eq("id", holder["id"]).execute()
         return enrich_users([profile], _fetch_employees_for_linking())[0]
