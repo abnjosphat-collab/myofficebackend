@@ -137,3 +137,78 @@ async def test_add_comment_inserts_and_returns_row(monkeypatch):
     assert result["task_id"] == 5
     assert result["text"] == "in progress"
     assert fake.table_obj.rows == [result]
+
+
+# ─── Due reminders ──────────────────────────────────────────────────────────
+
+class _FakeDueTable:
+    """Applies eq/gte/lte filters over preset rows the way PostgREST would."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.filters = []
+        self._limit = None
+
+    def select(self, *a, **k): return self
+    def eq(self, col, val): self.filters.append(("eq", col, val)); return self
+    def gte(self, col, val): self.filters.append(("gte", col, val)); return self
+    def lte(self, col, val): self.filters.append(("lte", col, val)); return self
+    def order(self, *a, **k): return self
+    def limit(self, n): self._limit = n; return self
+
+    def execute(self):
+        out = list(self.rows)
+        for op, col, val in self.filters:
+            if op == "eq":
+                out = [r for r in out if r.get(col) == val]
+            elif op == "gte":
+                out = [r for r in out if r.get(col) and r[col] >= val]
+            elif op == "lte":
+                out = [r for r in out if r.get(col) and r[col] <= val]
+        out.sort(key=lambda r: r.get("reminder_at") or "")
+        if self._limit is not None:
+            out = out[: self._limit]
+        return _SelectResp(out)
+
+
+class _FakeDueSupabase:
+    def __init__(self, rows):
+        self.table_obj = _FakeDueTable(rows)
+
+    def table(self, name):
+        assert name == "tasks_events"
+        return self.table_obj
+
+
+@pytest.mark.asyncio
+async def test_due_reminders_returns_only_pending_items_inside_the_window(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    iso = lambda dt: dt.isoformat()
+    rows = [
+        {"id": 1, "title": "due now", "status": "pending", "reminder_at": iso(now - timedelta(minutes=5))},
+        {"id": 2, "title": "done already", "status": "completed", "reminder_at": iso(now - timedelta(minutes=5))},
+        {"id": 3, "title": "later today", "status": "pending", "reminder_at": iso(now + timedelta(hours=3))},
+        {"id": 4, "title": "too old", "status": "pending", "reminder_at": iso(now - timedelta(hours=5))},
+        {"id": 5, "title": "no reminder", "status": "pending", "reminder_at": None},
+    ]
+    monkeypatch.setattr(te, "supabase", _FakeDueSupabase(rows))
+    result = await te.due_reminders()
+    assert [r["id"] for r in result] == [1]
+
+
+@pytest.mark.asyncio
+async def test_due_reminders_answers_empty_when_the_column_is_missing(monkeypatch):
+    class _Boom:
+        def table(self, name): raise Exception("column tasks_events.reminder_at does not exist")
+
+    monkeypatch.setattr(te, "supabase", _Boom())
+    assert await te.due_reminders() == []
+
+
+def test_reminder_at_is_part_of_create_and_update_models():
+    created = te.TaskEventCreate(title="Call stores", reminder_at="2026-12-26T07:00:00+00:00")
+    assert created.model_dump()["reminder_at"] == "2026-12-26T07:00:00+00:00"
+    updated = te.TaskEventUpdate(reminder_at=None)
+    assert "reminder_at" in updated.model_dump(exclude_unset=True)  # explicit null clears the alarm

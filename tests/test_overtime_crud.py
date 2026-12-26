@@ -629,11 +629,11 @@ async def test_update_overtime_update_failed_is_500(patch_supabase):
     assert exc.value.detail.startswith("Updating overtime failed. Please try again. (ref ")
 
 
-async def test_update_overtime_approve_without_authorization_is_401(patch_supabase):
+async def test_update_overtime_approve_without_a_linkable_designation_is_403(patch_supabase):
     patch_supabase({"select_return": [{"id": 7}], "update_return": [{"id": 7}]})
     with pytest.raises(HTTPException) as exc:
         await update_overtime(7, OvertimeUpdate(status="approved"), authorization=None, current_user=CURRENT_USER)
-    assert exc.value.status_code == 401
+    assert exc.value.status_code == 403 and "not linked" in exc.value.detail
 
 
 async def test_update_overtime_approve_with_insufficient_role_is_403(patch_supabase, patch_auth):
@@ -657,7 +657,8 @@ async def test_update_overtime_reject_with_insufficient_role_is_403(patch_supaba
     assert exc.value.status_code == 403
 
 
-async def test_update_overtime_approve_with_manager_role_succeeds(patch_supabase, patch_auth):
+async def test_update_overtime_approve_with_manager_role_succeeds(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "resolve_designation", lambda *a, **k: "Winder Technician")
     fake = patch_supabase({
         "select_return": [{"id": 7}],
         "update_return": [{"id": 7, "status": "approved", "spares_used": "[]"}],
@@ -669,6 +670,36 @@ async def test_update_overtime_approve_with_manager_role_succeeds(patch_supabase
     )
 
     assert result["status"] == "approved"
+
+
+async def test_update_overtime_engineering_manager_cannot_sign_level_2(patch_supabase, patch_auth, monkeypatch):
+    fake = patch_supabase({
+        "select_return": [{"id": 7, "status": "pending", "sig_level_1_by": "Foreman One"}],
+        "update_return": [{"id": 7, "spares_used": None}],
+    })
+    patch_auth(role="manager")
+    monkeypatch.setattr(overtime_mod, "resolve_designation", lambda *a, **k: "Engineering Manager")
+    with pytest.raises(HTTPException) as exc:
+        await update_overtime(
+            7, OvertimeUpdate(status="approved"), authorization="Bearer [REDACTED]", current_user=CURRENT_USER,
+        )
+    assert exc.value.status_code == 403 and "Level 2" in exc.value.detail and "Engineering Manager" in exc.value.detail
+    assert [c for c in fake.state["calls"] if c["op"] == "update"] == []
+
+
+async def test_update_overtime_foreman_signs_level_2_as_stand_in(patch_supabase, patch_auth, monkeypatch):
+    fake = patch_supabase({
+        "select_return": [{"id": 7, "status": "pending", "sig_level_1_by": "Winder Tech"}],
+        "update_return": [{"id": 7, "status": "pending", "spares_used": None}],
+    })
+    patch_auth(role="manager")
+    monkeypatch.setattr(overtime_mod, "resolve_designation", lambda *a, **k: "Foreman")
+    await update_overtime(
+        7, OvertimeUpdate(status="approved"), authorization="Bearer [REDACTED]", current_user=CURRENT_USER,
+    )
+    payload = next(c for c in fake.state["calls"] if c["op"] == "update")["payload"]
+    assert payload["status"] == "pending" and payload["sig_level_2_by"] == CURRENT_USER["email"]
+    assert "approved_by" not in payload
 
 
 async def test_update_overtime_status_paid_without_manager_is_403(patch_supabase, patch_auth):
@@ -741,7 +772,8 @@ async def test_delete_overtime_db_error_is_500(patch_supabase, patch_auth):
 
 # ─── bulk_update_overtime_status ─────────────────────────────────────────────────────
 
-async def test_bulk_update_overtime_status_approve_happy_path(patch_supabase, patch_auth):
+async def test_bulk_update_overtime_status_approve_happy_path(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "resolve_designation", lambda *a, **k: "Winder Technician")
     fake = patch_supabase({
         "select_return": [
             {"id": 1, "status": "pending", "date": "2024-01-05", "start_time": "17:00", "end_time": "19:00"},
@@ -763,10 +795,10 @@ async def test_bulk_update_overtime_status_approve_happy_path(patch_supabase, pa
     assert result.failed == 1
     assert len(result.updated) == 2
     update_call = next(c for c in fake.state["calls"] if c["op"] == "update")
-    assert update_call["payload"]["status"] == "approved"
-    # The approver is the signed-in person, whatever the browser claims ("Mgr" was sent and is ignored).
-    assert update_call["payload"]["approved_by"] == CURRENT_USER["email"]
-    assert update_call["payload"]["approved_at"]
+    # Level 1 signature by the signed-in person; still pending until level 3.
+    assert update_call["payload"]["status"] == "pending"
+    assert update_call["payload"]["sig_level_1_by"] == CURRENT_USER["email"]
+    assert "approved_by" not in update_call["payload"] and "approved_at" not in update_call["payload"]
     assert ("id", "in", [1, 2]) in update_call["filters"]
     assert ("status", "in", ["pending", "rejected"]) in update_call["filters"]
 
@@ -782,7 +814,8 @@ async def test_bulk_update_overtime_status_reject_without_manager_is_403(patch_s
     assert exc.value.status_code == 403
 
 
-async def test_bulk_update_overtime_status_db_error_is_500(patch_supabase, patch_auth):
+async def test_bulk_update_overtime_status_db_error_is_500(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "resolve_designation", lambda *a, **k: "Winder Technician")
     patch_supabase({
         "raise_op": "update", "raise_msg": "bulk failed",
         "select_return": [{"id": 1, "status": "pending", "date": "2024-01-05", "start_time": "17:00", "end_time": "19:00"}],
@@ -799,6 +832,7 @@ async def test_bulk_update_overtime_status_db_error_is_500(patch_supabase, patch
     assert exc.value.detail.startswith("Bulk-updating overtime failed. Please try again. (ref ")
 
 async def test_bulk_approve_signs_a_rejected_overtime_again(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "resolve_designation", lambda *a, **k: "Winder Technician")
     monkeypatch.setattr(overtime_mod, "_overlapping_request", lambda *a, **k: None)
     fake = patch_supabase({
         "select_return": [
@@ -1060,8 +1094,9 @@ async def test_take_as_leave_needs_a_manager(monkeypatch, patch_auth):
 
 # ─── who approved is the session, a stale edit is refused, approved overtime is not deleted ────────────────────────
 
-async def test_update_overtime_approval_is_stamped_from_the_session_not_the_browser(patch_supabase, patch_auth):
-    fake = patch_supabase({"select_return": [{"id": 7, "status": "pending"}], "update_return": [{"id": 7, "status": "approved", "spares_used": None}]})
+async def test_update_overtime_approval_is_stamped_from_the_session_not_the_browser(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "resolve_designation", lambda *a, **k: "Engineering Manager")
+    fake = patch_supabase({"select_return": [{"id": 7, "status": "pending", "sig_level_1_by": "Foreman One", "sig_level_2_by": "Section Head"}], "update_return": [{"id": 7, "status": "approved", "spares_used": None}]})
     patch_auth(role="manager")
     user = {**CURRENT_USER, "name": "Edson Mavhondo"}
     await update_overtime(7, OvertimeUpdate(status="approved", approved_by="Someone Else", approved_at="1999-01-01"), authorization="Bearer t", current_user=user)

@@ -14,6 +14,7 @@ from app.audit import decision_stamp, has_columns
 from app.concurrency import assert_unchanged, touch
 from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, filter_rows, person_ids_for, row_visible, stamp_create, viewer_scope
 from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, overlapping_leave
+from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, level_fields, next_level, resolve_designation
 import logging
 import traceback
 
@@ -53,6 +54,9 @@ class LeaveUpdate(BaseModel):
     status: Optional[str] = None
     notes: Optional[str] = None
     exclude_weekends_holidays: Optional[bool] = None
+    # The drawn signature for a level signing (status='approved' signs the next
+    # unsigned level; see app/signature_levels.py). Never an approver name/time.
+    approval_signature: Optional[str] = None
     # The updated_at the edit form was opened with; a save is refused if the record has changed since (app/concurrency.py).
     expected_updated_at: Optional[str] = None
 
@@ -86,6 +90,13 @@ class LeaveResponse(BaseModel):
     approved_at: Optional[datetime] = None
     rejected_by: Optional[str] = None
     rejected_at: Optional[datetime] = None
+    # Three signature levels (Foreman, Section Head, HOD); absent until the migration runs.
+    sig_level_1_by: Optional[str] = None
+    sig_level_1_at: Optional[datetime] = None
+    sig_level_2_by: Optional[str] = None
+    sig_level_2_at: Optional[datetime] = None
+    sig_level_3_by: Optional[str] = None
+    sig_level_3_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -98,6 +109,8 @@ class LeaveResponse(BaseModel):
 class BulkLeaveStatusUpdate(BaseModel):
     ids: List[int] = Field(..., min_items=1)
     status: str
+    # The one drawn signature stamped on each row's next level (approve only).
+    approval_signature: Optional[str] = None
 
     @validator('status')
     def status_must_be_approval(cls, v):
@@ -124,6 +137,11 @@ def _decision_fields(status: Any, user: Dict[str, Any]) -> Dict[str, Any]:
     """Approver/rejecter stamps from the session, once the columns exist (so the code is safe before and after the migration)."""
     stamp = decision_stamp(status, user)
     return stamp if stamp and has_columns(supabase, "leaves", _DECISION_COLUMNS) else {}
+
+
+def _levels_enabled() -> bool:
+    """Whether the signature-level columns exist yet (legacy single-step signing until they do)."""
+    return has_columns(supabase, "leaves", SIG_COLUMNS)
 
 
 # ---------- POST create leave ----------
@@ -251,45 +269,76 @@ async def bulk_update_leave_status(
     authorization: Optional[str] = Header(None),
     current_user: dict = Depends(get_current_user),
 ):
+    # Rejecting stays a manager act; approving signs the next signature level
+    # per row, governed by designation eligibility (app/signature_levels.py).
     await require_role_if_status_in(
-        body.status, {'approved', 'rejected'}, 'manager', authorization, context="Bulk leave approval",
+        body.status, {'rejected'}, 'manager', authorization, context="Bulk leave approval",
     )
     try:
         ids = list(dict.fromkeys(body.ids))
         requested = len(ids)
         person_ids = person_ids_for(supabase, current_user) if viewer_scope(current_user) is not None else None
+        levels_on = body.status == "approved" and _levels_enabled()
+        cols = "id,employee_id,status,start_date,end_date"
+        if levels_on:
+            cols += ",sig_level_1_by,sig_level_2_by,sig_level_3_by"
         targets = rows(
             supabase.table("leaves")
-            .select("id,employee_id,status,start_date,end_date")
+            .select(cols)
             .in_("id", ids)
             .execute()
         ) if ids else []
         if person_ids is not None:
             targets = [t for t in targets if row_visible(current_user, "leaves", t, supabase, person_ids)]
-        # Approving may sign a previously rejected request again (the single-record
-        # PATCH already allows it for a manager); rejecting stays pending-only.
-        # A rejected row that would land on another live request is left out and
-        # counted as failed, mirroring the single-record reopen check.
-        eligible: List[Any] = []
-        for t in targets:
-            st = str(t.get("status") or "pending").lower()
-            if st == "pending":
-                eligible.append(t["id"])
-            elif st == "rejected" and body.status == "approved":
-                clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"])
-                if not clash:
-                    eligible.append(t["id"])
-        data_to_update: Dict[str, Any] = {"status": body.status, **_decision_fields(body.status, current_user)}
-        if eligible:
-            query = supabase.table("leaves").update(data_to_update).in_("id", eligible)
-            if body.status == "approved":
-                query = query.in_("status", ["pending", "rejected"])
-            else:
-                query = query.eq("status", "pending")
-            response = query.execute()
-            updated = response.data or []
+        updated: List[Dict[str, Any]] = []
+        if levels_on:
+            # Each row advances by its next unsigned level; the signer must be
+            # eligible for that row's level. A rejected row that would clash
+            # with another live request is left out, counted failed.
+            designation = resolve_designation(supabase, current_user)
+            groups: Dict[int, List[Any]] = {}
+            for t in targets:
+                st = str(t.get("status") or "pending").lower()
+                if st not in ("pending", "rejected"):
+                    continue
+                lvl = next_level(t)
+                if lvl is None or designation is None or not can_sign(lvl, designation):
+                    continue
+                if st == "rejected":
+                    clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"])
+                    if clash:
+                        continue
+                groups.setdefault(lvl, []).append(t["id"])
+            for lvl, gids in groups.items():
+                payload: Dict[str, Any] = {
+                    "status": "approved" if lvl == 3 else "pending",
+                    **level_fields(lvl, current_user, body.approval_signature),
+                }
+                if lvl == 3:
+                    payload.update(_decision_fields("approved", current_user))
+                resp = supabase.table("leaves").update(payload).in_("id", gids).in_("status", ["pending", "rejected"]).execute()
+                updated.extend(resp.data or [])
         else:
-            updated = []
+            if body.status == "approved":
+                await require_role('manager')(authorization)
+            eligible: List[Any] = []
+            for t in targets:
+                st = str(t.get("status") or "pending").lower()
+                if st == "pending":
+                    eligible.append(t["id"])
+                elif st == "rejected" and body.status == "approved":
+                    clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"])
+                    if not clash:
+                        eligible.append(t["id"])
+            data_to_update: Dict[str, Any] = {"status": body.status, **_decision_fields(body.status, current_user)}
+            if eligible:
+                query = supabase.table("leaves").update(data_to_update).in_("id", eligible)
+                if body.status == "approved":
+                    query = query.in_("status", ["pending", "rejected"])
+                else:
+                    query = query.eq("status", "pending")
+                response = query.execute()
+                updated = response.data or []
         succeeded = len(updated)
         failed = max(0, requested - succeeded)
         return BulkLeaveStatusResponse(succeeded=succeeded, failed=failed, updated=updated)
@@ -312,23 +361,47 @@ async def get_leave(leave_id: int, current_user: dict = Depends(get_current_user
 # ---------- PATCH update leave ----------
 @router.patch("/{leave_id}", response_model=LeaveResponse)
 async def update_leave(leave_id: int, updated: LeaveUpdate, authorization: Optional[str] = Header(None), current_user: dict = Depends(get_current_user)):
-    # Any edit requires a signed-in user (current_user); approve/reject additionally
-    # requires manager+ (checked below against the same Authorization header).
-    await require_role_if_status_in(updated.status, {'approved', 'rejected'}, 'manager', authorization, context="Leave approval")
+    # Any edit requires a signed-in user (current_user). Rejecting requires
+    # manager+; approving signs the next signature level and is governed by
+    # designation eligibility (app/signature_levels.py), checked below.
+    await require_role_if_status_in(updated.status, {'rejected'}, 'manager', authorization, context="Leave approval")
+    levels_on = _levels_enabled()
     # Once a request has been decided, changing it in any way (editing it, or reopening it to pending) is a manager's call;
-    # a pending request can still be amended by whoever is signed in. Checked before the try block so the refusal stays a 403.
+    # a pending request can still be amended by whoever is signed in. A pure signing act (status + signature only)
+    # on a decided row is governed by level eligibility instead. Checked before the try block so the refusal stays a 403.
     decided = one_row(supabase.table("leaves").select("id,status,employee_id").eq("id", leave_id).execute())
     if viewer_scope(current_user) is not None:
         assert_row_visible(current_user, "leaves", decided, supabase,
                            person_ids_for(supabase, current_user),
                            detail=f"Leave with ID {leave_id} not found")
     if decided and decided.get("status") in {"approved", "rejected"}:
-        await require_role('manager')(authorization)
+        pure_sign = (
+            levels_on
+            and str(updated.status or "").lower() == "approved"
+            and set(updated.model_dump(exclude_unset)) <= {"status", "approval_signature", "expected_updated_at"}
+        )
+        if not pure_sign:
+            await require_role('manager')(authorization)
     try:
         existing = get_or_404(supabase, "leaves", leave_id, detail=f"Leave with ID {leave_id} not found")
 
         data_to_update = updated.model_dump(exclude_unset=True)
         assert_unchanged(existing, data_to_update.pop('expected_updated_at', None))
+
+        # A level signing: status='approved' signs the next unsigned level and
+        # only the level-3 signing lands the request on 'approved'; interim
+        # signings stay 'pending' with their stamps on the record.
+        drawn_signature = data_to_update.pop('approval_signature', None)
+        if str(data_to_update.get('status') or '').lower() == 'approved':
+            if levels_on:
+                lvl = next_level(existing)
+                if lvl is None:
+                    raise HTTPException(status_code=409, detail="This leave request already has all three signatures.")
+                check_level_eligible(resolve_designation(supabase, current_user), lvl)
+                data_to_update['status'] = 'approved' if lvl == 3 else 'pending'
+                data_to_update.update(level_fields(lvl, current_user, drawn_signature))
+            else:
+                await require_role('manager')(authorization)
 
         if (
             'start_date' in data_to_update
