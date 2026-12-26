@@ -48,8 +48,8 @@ def validate_report_targets(payload: Any) -> Dict[str, float]:
 
 def _read(key: str) -> Any:
     resp = supabase.table(TABLE).select("value").eq("key", key).limit(1).execute()
-    rows = resp.data or []
-    return rows[0]["value"] if rows else None
+    rows: list[Any] = list(resp.data or [])
+    return rows[0].get("value") if rows else None
 
 
 @router.get("/report-targets")

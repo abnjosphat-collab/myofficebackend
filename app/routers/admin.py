@@ -195,7 +195,7 @@ async def list_users(current_user: dict = Depends(require_role("admin"))):
 
 def _load_profile(user_id: str) -> dict:
     resp = supabase.table(TABLE).select("*").eq("id", user_id).limit(1).execute()
-    rows = resp.data or []
+    rows: list[Any] = list(resp.data or [])
     if not rows:
         raise HTTPException(status_code=404, detail="User not found.")
     return rows[0]
@@ -223,9 +223,9 @@ async def link_employee(
         employees = emp_resp.data or []
         if not employees:
             raise HTTPException(status_code=404, detail="Employee record not found.")
-        holders = (
+        holders: list[Any] = list((
             supabase.table("employees").select("id").ilike("email", email).execute()
-        ).data or []
+        ).data or [])
         if any(str(h["id"]) != str(body.employee_id) for h in holders):
             raise HTTPException(
                 status_code=409,
