@@ -461,22 +461,42 @@ def _bulk_update_overtime_status(body: BulkStatusUpdate, current_user: dict):
     try:
         ids = list(dict.fromkeys(body.ids))
         requested = len(ids)
-        if viewer_scope(current_user) is not None:
-            person_ids = person_ids_for(supabase, current_user)
-            targets = rows(supabase.table("overtime").select(_link_columns("id,employee_id,status")).in_("id", ids).execute())
-            ids = [t["id"] for t in targets if row_visible(current_user, "overtime", t, supabase, person_ids)]
+        person_ids = person_ids_for(supabase, current_user) if viewer_scope(current_user) is not None else None
+        targets = rows(
+            supabase.table("overtime")
+            .select(_link_columns("id,employee_id,status,date,start_time,end_time"))
+            .in_("id", ids)
+            .execute()
+        ) if ids else []
+        if person_ids is not None:
+            targets = [t for t in targets if row_visible(current_user, "overtime", t, supabase, person_ids)]
+        # Approving may sign a previously rejected request again (the single-record
+        # PATCH already allows it for a manager); rejecting stays pending-only.
+        # A rejected row clashing with another live request is left out and
+        # counted as failed, mirroring the single-record reopen check.
+        eligible: List[Any] = []
+        for t in targets:
+            st = str(t.get("status") or "pending").lower()
+            if st == "pending":
+                eligible.append(t["id"])
+            elif st == "rejected" and body.status == "approved":
+                clash = _overlapping_request(
+                    t.get("employee_id"), t.get("date"), t.get("start_time"), t.get("end_time"),
+                    ignore_id=t["id"], employee_db_id=t.get("employee_db_id"),
+                )
+                if not clash:
+                    eligible.append(t["id"])
         data_to_update: Dict[str, Any] = {"status": body.status, **decision_stamp(body.status, current_user)}
         if body.status == 'approved' and body.approval_signature is not None:
             data_to_update['approval_signature'] = body.approval_signature
 
-        if ids:
-            response = (
-                supabase.table("overtime")
-                .update(data_to_update)
-                .in_("id", ids)
-                .eq("status", "pending")
-                .execute()
-            )
+        if eligible:
+            query = supabase.table("overtime").update(data_to_update).in_("id", eligible)
+            if body.status == 'approved':
+                query = query.in_("status", ["pending", "rejected"])
+            else:
+                query = query.eq("status", "pending")
+            response = query.execute()
             updated = [_overtime_row(row) for row in rows(response)]
         else:
             updated = []

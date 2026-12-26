@@ -257,19 +257,36 @@ async def bulk_update_leave_status(
     try:
         ids = list(dict.fromkeys(body.ids))
         requested = len(ids)
-        if viewer_scope(current_user) is not None:
-            person_ids = person_ids_for(supabase, current_user)
-            targets = rows(supabase.table("leaves").select("id,employee_id,status").in_("id", ids).execute())
-            ids = [t["id"] for t in targets if row_visible(current_user, "leaves", t, supabase, person_ids)]
+        person_ids = person_ids_for(supabase, current_user) if viewer_scope(current_user) is not None else None
+        targets = rows(
+            supabase.table("leaves")
+            .select("id,employee_id,status,start_date,end_date")
+            .in_("id", ids)
+            .execute()
+        ) if ids else []
+        if person_ids is not None:
+            targets = [t for t in targets if row_visible(current_user, "leaves", t, supabase, person_ids)]
+        # Approving may sign a previously rejected request again (the single-record
+        # PATCH already allows it for a manager); rejecting stays pending-only.
+        # A rejected row that would land on another live request is left out and
+        # counted as failed, mirroring the single-record reopen check.
+        eligible: List[Any] = []
+        for t in targets:
+            st = str(t.get("status") or "pending").lower()
+            if st == "pending":
+                eligible.append(t["id"])
+            elif st == "rejected" and body.status == "approved":
+                clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"])
+                if not clash:
+                    eligible.append(t["id"])
         data_to_update: Dict[str, Any] = {"status": body.status, **_decision_fields(body.status, current_user)}
-        if ids:
-            response = (
-                supabase.table("leaves")
-                .update(data_to_update)
-                .in_("id", ids)
-                .eq("status", "pending")
-                .execute()
-            )
+        if eligible:
+            query = supabase.table("leaves").update(data_to_update).in_("id", eligible)
+            if body.status == "approved":
+                query = query.in_("status", ["pending", "rejected"])
+            else:
+                query = query.eq("status", "pending")
+            response = query.execute()
             updated = response.data or []
         else:
             updated = []

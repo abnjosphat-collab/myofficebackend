@@ -743,6 +743,10 @@ async def test_delete_overtime_db_error_is_500(patch_supabase, patch_auth):
 
 async def test_bulk_update_overtime_status_approve_happy_path(patch_supabase, patch_auth):
     fake = patch_supabase({
+        "select_return": [
+            {"id": 1, "status": "pending", "date": "2024-01-05", "start_time": "17:00", "end_time": "19:00"},
+            {"id": 2, "status": "pending", "date": "2024-01-06", "start_time": "17:00", "end_time": "19:00"},
+        ],
         "update_return": [
             {"id": 1, "status": "approved", "approved_by": "Mgr", "spares_used": None},
             {"id": 2, "status": "approved", "approved_by": "Mgr", "spares_used": None},
@@ -763,8 +767,8 @@ async def test_bulk_update_overtime_status_approve_happy_path(patch_supabase, pa
     # The approver is the signed-in person, whatever the browser claims ("Mgr" was sent and is ignored).
     assert update_call["payload"]["approved_by"] == CURRENT_USER["email"]
     assert update_call["payload"]["approved_at"]
-    assert ("id", "in", [1, 2, 3]) in update_call["filters"]
-    assert ("status", "pending") in update_call["filters"]
+    assert ("id", "in", [1, 2]) in update_call["filters"]
+    assert ("status", "in", ["pending", "rejected"]) in update_call["filters"]
 
 
 async def test_bulk_update_overtime_status_reject_without_manager_is_403(patch_supabase, patch_auth):
@@ -779,7 +783,10 @@ async def test_bulk_update_overtime_status_reject_without_manager_is_403(patch_s
 
 
 async def test_bulk_update_overtime_status_db_error_is_500(patch_supabase, patch_auth):
-    patch_supabase({"raise_op": "update", "raise_msg": "bulk failed"})
+    patch_supabase({
+        "raise_op": "update", "raise_msg": "bulk failed",
+        "select_return": [{"id": 1, "status": "pending", "date": "2024-01-05", "start_time": "17:00", "end_time": "19:00"}],
+    })
     patch_auth(role="manager")
     with pytest.raises(HTTPException) as exc:
         await bulk_update_overtime_status(
@@ -790,6 +797,73 @@ async def test_bulk_update_overtime_status_db_error_is_500(patch_supabase, patch
     # 500s are generic since the server_error codemod: no internal text leaks.
     assert "bulk failed" not in exc.value.detail
     assert exc.value.detail.startswith("Bulk-updating overtime failed. Please try again. (ref ")
+
+async def test_bulk_approve_signs_a_rejected_overtime_again(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "_overlapping_request", lambda *a, **k: None)
+    fake = patch_supabase({
+        "select_return": [
+            {"id": 1, "status": "pending", "date": "2024-01-05", "start_time": "17:00", "end_time": "19:00"},
+            {"id": 2, "status": "rejected", "date": "2024-01-06", "start_time": "17:00", "end_time": "19:00"},
+        ],
+        "update_return": [
+            {"id": 1, "status": "approved", "spares_used": None},
+            {"id": 2, "status": "approved", "spares_used": None},
+        ],
+    })
+    patch_auth(role="manager")
+
+    result = await bulk_update_overtime_status(
+        BulkStatusUpdate(ids=[1, 2], status="approved"),
+        authorization="Bearer [REDACTED]", current_user=CURRENT_USER,
+    )
+
+    assert result.succeeded == 2
+    assert result.failed == 0
+    update_call = next(c for c in fake.state["calls"] if c["op"] == "update")
+    assert ("id", "in", [1, 2]) in update_call["filters"]
+
+
+async def test_bulk_approve_skips_a_rejected_overtime_that_would_clash(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "_overlapping_request", lambda *a, **k: {"id": 99})
+    fake = patch_supabase({
+        "select_return": [
+            {"id": 2, "status": "rejected", "date": "2024-01-06", "start_time": "17:00", "end_time": "19:00"},
+        ],
+        "update_return": [{"id": 2, "status": "approved", "spares_used": None}],
+    })
+    patch_auth(role="manager")
+
+    result = await bulk_update_overtime_status(
+        BulkStatusUpdate(ids=[2], status="approved"),
+        authorization="Bearer [REDACTED]", current_user=CURRENT_USER,
+    )
+
+    assert result.succeeded == 0
+    assert result.failed == 1
+    assert [c for c in fake.state["calls"] if c["op"] == "update"] == []
+
+
+async def test_bulk_reject_stays_pending_only_overtime(patch_supabase, patch_auth):
+    fake = patch_supabase({
+        "select_return": [
+            {"id": 1, "status": "pending", "date": "2024-01-05", "start_time": "17:00", "end_time": "19:00"},
+            {"id": 2, "status": "rejected", "date": "2024-01-06", "start_time": "17:00", "end_time": "19:00"},
+        ],
+        "update_return": [{"id": 1, "status": "rejected", "spares_used": None}],
+    })
+    patch_auth(role="manager")
+
+    result = await bulk_update_overtime_status(
+        BulkStatusUpdate(ids=[1, 2], status="rejected"),
+        authorization="Bearer [REDACTED]", current_user=CURRENT_USER,
+    )
+
+    assert result.succeeded == 1
+    assert result.failed == 1
+    update_call = next(c for c in fake.state["calls"] if c["op"] == "update")
+    assert ("id", "in", [1]) in update_call["filters"]
+    assert ("status", "pending") in update_call["filters"]
+
 
 # ─── bulk_edit_overtime ──────────────────────────────────────────────────────────
 
