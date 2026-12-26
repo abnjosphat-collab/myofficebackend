@@ -407,6 +407,7 @@ async def test_bulk_update_leave_status_approve_happy_path(patch_supabase, monke
 
     state = patch_supabase({
         "leaves": {
+            "select_return": [_leave_row(id=1), _leave_row(id=2)],
             "update_return": [
                 _leave_row(id=1, status="approved"),
                 _leave_row(id=2, status="approved"),
@@ -423,7 +424,78 @@ async def test_bulk_update_leave_status_approve_happy_path(patch_supabase, monke
     update_calls = [c for c in state["calls"] if c["op"] == "update"]
     assert len(update_calls) == 1
     assert update_calls[0]["payload"]["status"] == "approved"
-    assert ("id", "in", [1, 2, 3]) in update_calls[0]["filters"]
+    assert ("id", "in", [1, 2]) in update_calls[0]["filters"]
+    assert ("status", "in", ["pending", "rejected"]) in update_calls[0]["filters"]
+
+
+async def test_bulk_approve_signs_a_rejected_leave_again(patch_supabase, monkeypatch):
+    async def _allow_gate(*a, **k):
+        return None
+    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
+    monkeypatch.setattr(leaves_mod, "overlapping_leave", lambda *a, **k: None)
+
+    state = patch_supabase({
+        "leaves": {
+            "select_return": [_leave_row(id=1), _leave_row(id=2, status="rejected")],
+            "update_return": [
+                _leave_row(id=1, status="approved"),
+                _leave_row(id=2, status="approved"),
+            ],
+        },
+    })
+    result = await bulk_update_leave_status(
+        BulkLeaveStatusUpdate(ids=[1, 2], status="approved"),
+        authorization=None,
+        current_user={"user_id": "u1"},
+    )
+    assert result.succeeded == 2
+    assert result.failed == 0
+    update_calls = [c for c in state["calls"] if c["op"] == "update"]
+    assert ("id", "in", [1, 2]) in update_calls[0]["filters"]
+
+
+async def test_bulk_approve_skips_a_rejected_leave_that_would_clash(patch_supabase, monkeypatch):
+    async def _allow_gate(*a, **k):
+        return None
+    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
+    monkeypatch.setattr(leaves_mod, "overlapping_leave", lambda *a, **k: {"id": 99})
+
+    state = patch_supabase({
+        "leaves": {
+            "select_return": [_leave_row(id=2, status="rejected")],
+            "update_return": [_leave_row(id=2, status="approved")],
+        },
+    })
+    result = await bulk_update_leave_status(
+        BulkLeaveStatusUpdate(ids=[2], status="approved"),
+        authorization=None,
+        current_user={"user_id": "u1"},
+    )
+    assert result.succeeded == 0
+    assert result.failed == 1
+    assert [c for c in state["calls"] if c["op"] == "update"] == []
+
+
+async def test_bulk_reject_stays_pending_only(patch_supabase, monkeypatch):
+    async def _allow_gate(*a, **k):
+        return None
+    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
+
+    state = patch_supabase({
+        "leaves": {
+            "select_return": [_leave_row(id=1), _leave_row(id=2, status="rejected")],
+            "update_return": [_leave_row(id=1, status="rejected")],
+        },
+    })
+    result = await bulk_update_leave_status(
+        BulkLeaveStatusUpdate(ids=[1, 2], status="rejected"),
+        authorization=None,
+        current_user={"user_id": "u1"},
+    )
+    assert result.succeeded == 1
+    assert result.failed == 1
+    update_calls = [c for c in state["calls"] if c["op"] == "update"]
+    assert ("id", "in", [1]) in update_calls[0]["filters"]
     assert ("status", "pending") in update_calls[0]["filters"]
 
 

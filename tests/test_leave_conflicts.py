@@ -223,7 +223,7 @@ async def test_approval_still_works_before_the_columns_exist(fake, monkeypatch):
 
 
 async def test_bulk_approval_is_stamped_from_the_session(fake, monkeypatch):
-    f = fake()
+    f = fake(existing=[row(1), row(2)])
 
     async def allow(authorization):
         return USER
