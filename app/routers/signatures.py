@@ -16,6 +16,7 @@ from supabase import create_client
 from app.supabase_client import supabase
 from app.auth import get_current_user
 from app.errors import server_error
+from app.signature_levels import can_sign, resolve_designation
 import logging
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,17 @@ def _verify_password(email: str, password: str) -> bool:
     except Exception:
         # Wrong password raises — that's an expected outcome, not an error.
         return False
+
+
+@router.get("/my-levels")
+async def my_signature_levels(user: dict = Depends(get_current_user)):
+    """Which signature levels the caller may sign, from their personnel
+    designation — so the UI can hide sign actions they cannot use. The
+    designation is their own record's, resolved exactly like a signing;
+    unlinked accounts get an empty list. Enforcement stays server-side."""
+    designation = resolve_designation(supabase, user)
+    levels = [lvl for lvl in (1, 2, 3) if designation and can_sign(lvl, designation)]
+    return {"designation": designation, "levels": levels}
 
 
 @router.get("/me")
