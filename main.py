@@ -52,8 +52,22 @@ async def lifespan(app: FastAPI):
         logger.info("✅ Redis connection established")
     else:
         logger.warning("⚠️ Redis unreachable at startup — continuing without cache")
+    # Push scheduler: sends due task reminders to subscribed devices.
+    # Self-guarding (logs and continues on any failure) - never fatal.
+    push_task = None
+    try:
+        import asyncio
+
+        from app.push_notify import push_scheduler
+        from app.supabase_client import supabase as _supabase
+
+        push_task = asyncio.create_task(push_scheduler(_supabase))
+    except Exception:
+        logger.warning("Push scheduler did not start", exc_info=True)
     yield
     # Shutdown
+    if push_task is not None:
+        push_task.cancel()
     await close_redis()
     logger.info("🛑 Shutting down MyOffice API...")
 
@@ -301,6 +315,8 @@ for _name, _prefix, _tags, _key in [
     ("standby_rotations", "/api/standby-rotations", ["Standby Rotations"], None),
     ("duty_rotations", "/api/duty-rotations", ["Duty Rotations"], None),
     ("rotation_covers", "/api/rotation-covers", ["Rotation Covers"], None),
+    ("push", None, ["Push"], None),
+    ("settings", None, ["Settings"], None),
 ]:
     register_router(_name, _prefix, _tags, _key)
 

@@ -45,6 +45,66 @@ class UserProfileUpdate(BaseModel):
     role: str
 
 
+class LinkEmployeeRequest(BaseModel):
+    employee_id: str
+
+
+def _norm_email(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _norm_name(value: Any) -> str:
+    return " ".join(str(value or "").split()).lower()
+
+
+def enrich_users(profiles: list, employees: list) -> list:
+    """Attach each account's personnel link to its profile row: the register
+    designation (resolved exactly like signing - email first, then a unique
+    full-name match), the signature levels that designation may sign, and
+    the matched register row id when the match is by email. Pure - the
+    caller fetches both lists in one batched read each."""
+    from app.signature_levels import can_sign
+
+    by_email: dict = {}
+    by_name: dict = {}
+    for emp in employees:
+        email = _norm_email(emp.get("email"))
+        if email and email not in by_email:
+            by_email[email] = emp
+        full = _norm_name(f"{emp.get('first_name') or ''} {emp.get('last_name') or ''}")
+        if full:
+            by_name.setdefault(full, []).append(emp)
+
+    enriched = []
+    for profile in profiles:
+        row = dict(profile)
+        designation = None
+        linked_id = None
+        email = _norm_email(profile.get("email"))
+        match = by_email.get(email) if email else None
+        if match and match.get("designation"):
+            designation = str(match["designation"])
+            linked_id = match.get("id")
+        else:
+            name = _norm_name(profile.get("full_name"))
+            candidates = [e for e in by_name.get(name, []) if e.get("designation")] if name else []
+            if len(candidates) == 1:
+                designation = str(candidates[0]["designation"])
+        row["designation"] = designation
+        row["signable_levels"] = [lvl for lvl in (1, 2, 3) if designation and can_sign(lvl, designation)]
+        row["linked_employee_id"] = linked_id
+        enriched.append(row)
+    return enriched
+
+
+def _fetch_employees_for_linking() -> list:
+    return fetch_all_pages(
+        lambda start, end: supabase.table("employees")
+        .select("id,email,first_name,last_name,designation")
+        .order("id", desc=False).range(start, end).execute()
+    )
+
+
 class InviteUserRequest(BaseModel):
     email: str
     role: str = "user"
@@ -118,15 +178,86 @@ def _auth_admin_request(method: str, path: str) -> tuple[int, Any]:
 
 @router.get("/users")
 async def list_users(current_user: dict = Depends(require_role("admin"))):
-    """List every user profile — admin+ only."""
+    """List every user profile with its personnel link — admin+ only."""
     try:
-        return await run_in_threadpool(lambda: fetch_all_pages(
-            lambda start, end: supabase.table(TABLE).select("*")
-            .order("created_at", desc=False).order("id", desc=False).range(start, end).execute()
-        ))
+        def _load():
+            profiles = fetch_all_pages(
+                lambda start, end: supabase.table(TABLE).select("*")
+                .order("created_at", desc=False).order("id", desc=False).range(start, end).execute()
+            )
+            return enrich_users(profiles, _fetch_employees_for_linking())
+
+        return await run_in_threadpool(_load)
     except Exception as e:
         logger.error(f"Error listing users: {e}")
         raise server_error(e, "Loading users")
+
+
+def _load_profile(user_id: str) -> dict:
+    resp = supabase.table(TABLE).select("*").eq("id", user_id).limit(1).execute()
+    rows: list[Any] = list(resp.data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return rows[0]
+
+
+@router.post("/users/{user_id}/link-employee")
+async def link_employee(
+    user_id: str,
+    body: LinkEmployeeRequest,
+    current_user: dict = Depends(require_role("admin")),
+):
+    """Link an account to a personnel register row by copying the account's
+    email onto that row - the same tie every signing resolution uses. An
+    email already held by a different register row is refused, never
+    guessed over."""
+    def _link():
+        profile = _load_profile(user_id)
+        email = _norm_email(profile.get("email"))
+        if not email:
+            raise HTTPException(status_code=422, detail="This account has no email to link with.")
+        emp_resp = (
+            supabase.table("employees").select("id,email,first_name,last_name,designation")
+            .eq("id", body.employee_id).limit(1).execute()
+        )
+        employees = emp_resp.data or []
+        if not employees:
+            raise HTTPException(status_code=404, detail="Employee record not found.")
+        holders: list[Any] = list((
+            supabase.table("employees").select("id").ilike("email", email).execute()
+        ).data or [])
+        if any(str(h["id"]) != str(body.employee_id) for h in holders):
+            raise HTTPException(
+                status_code=409,
+                detail="That email already belongs to a different employee record. "
+                       "Clear it there first, or link that record instead.",
+            )
+        supabase.table("employees").update({"email": profile.get("email")}) \
+            .eq("id", body.employee_id).execute()
+        everyone = _fetch_employees_for_linking()
+        return enrich_users([profile], everyone)[0]
+
+    return await run_in_threadpool(_link)
+
+
+@router.post("/users/{user_id}/unlink-employee")
+async def unlink_employee(
+    user_id: str,
+    current_user: dict = Depends(require_role("admin")),
+):
+    """Clear the account email from whichever register row holds it."""
+    def _unlink():
+        profile = _load_profile(user_id)
+        email = _norm_email(profile.get("email"))
+        if email:
+            holders: list[Any] = list((
+                supabase.table("employees").select("id").ilike("email", email).execute()
+            ).data or [])
+            for holder in holders:
+                supabase.table("employees").update({"email": None}).eq("id", holder["id"]).execute()
+        return enrich_users([profile], _fetch_employees_for_linking())[0]
+
+    return await run_in_threadpool(_unlink)
 
 
 @router.patch("/users/{user_id}")

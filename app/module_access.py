@@ -33,6 +33,8 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     # Always allowed: own profile, settings pick-lists, shared photo upload.
     "signatures": None,
     "notifications": None,
+    "push": None,
+    "settings": None,
     "lookup_lists": None,
     "photos": None,
     "search": None,
