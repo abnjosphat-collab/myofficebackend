@@ -93,12 +93,17 @@ def _settings(**over):
 
 # ─── calendar (pure, hand-counted for 2027) ────────────────────────────────────
 
-# Month: (working_days, mondays). Holidays that fall on a weekday are excluded:
-# Jan 1 Fri; Mar 26 Fri + Mar 29 Mon (27th is a Saturday); Apr 18 Sun; May 1 Sat
-# + May 25 Tue; Aug 9 Mon + Aug 10 Tue; Sep 15 Wed; Dec 22 Wed (25th Sat, 26th Sun).
+# Month: (working_days, mondays). Weekday holidays are excluded, and a Sunday
+# holiday is observed the following Monday (Act s2 proviso, owner-approved;
+# skipped when that Monday is itself scheduled, e.g. Easter Monday):
+# Jan 1 Fri; Feb 22 Mon (21st Sun, observed); Mar 26 Fri + Mar 29 Mon Easter
+# Monday (28th Sun Easter Sunday, observed onto the already-scheduled Monday);
+# Apr 19 Mon (18th Sun, observed); May 1 Sat (not observed) + May 25 Tue;
+# Aug 9 Mon + Aug 10 Tue; Sep 15 Wed; Dec 22 Wed + Dec 27 Mon (26th Sun Boxing
+# Day, observed; 25th Sat).
 EXPECTED_2027 = {
-    1: (20, 4), 2: (20, 4), 3: (21, 5), 4: (22, 4), 5: (20, 5), 6: (22, 4),
-    7: (22, 4), 8: (20, 5), 9: (21, 4), 10: (21, 4), 11: (22, 5), 12: (22, 4),
+    1: (20, 4), 2: (19, 4), 3: (21, 5), 4: (21, 4), 5: (20, 5), 6: (22, 4),
+    7: (22, 4), 8: (20, 5), 9: (21, 4), 10: (21, 4), 11: (22, 5), 12: (21, 4),
 }
 
 
@@ -107,7 +112,7 @@ def test_2027_working_days_match_the_hand_count():
     assert [(m["month"], m["working_days"], m["weeks"]) for m in cal["months"]] == [
         (month, days, weeks) for month, (days, weeks) in EXPECTED_2027.items()
     ]
-    assert cal["total_working_days"] == 253
+    assert cal["total_working_days"] == 250
 
 
 def test_weeks_sum_to_52_or_53():
@@ -122,11 +127,17 @@ def test_holidays_carry_names_for_the_assumptions_sheet():
     assert all(h["name"] for m in months.values() for h in m["holidays"])
 
 
-def test_weekend_holidays_do_not_reduce_working_days():
-    # 18 Apr 2027 is a Sunday: April keeps all 22 weekdays.
+def test_sunday_holiday_is_observed_on_monday():
+    # 18 Apr 2027 Independence Day falls on a Sunday: Mon 19 Apr is the observed
+    # holiday, so April loses that working day (21, not 22). A Saturday holiday
+    # is not observed: 1 May 2027 Workers' Day leaves May's count untouched
+    # (20 = 21 weekdays minus Tue 25 May Africa Day only).
     months = {m["month"]: m for m in year_calendar(2027)["months"]}
-    assert months[4]["working_days"] == 22
+    assert months[4]["working_days"] == 21
     assert {"date": "2027-04-18", "name": "Independence Day"} in months[4]["holidays"]
+    assert {"date": "2027-04-19", "name": "Independence Day (observed)"} in months[4]["holidays"]
+    assert {"date": "2027-05-01", "name": "Workers' Day"} in months[5]["holidays"]
+    assert months[5]["working_days"] == 20
 
 
 # ─── GET (everyone signed in may read) ────────────────────────────────────────
