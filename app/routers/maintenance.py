@@ -240,6 +240,45 @@ class WorkOrderCommentCreate(BaseModel):
             raise ValueError("A comment cannot be empty")
         return v
 
+
+class ArtisanEntryCreate(BaseModel):
+    """One artisan's own account of the work they did on a job (append-only).
+    Each artisan adds their entry; nobody overwrites anybody else's. The single
+    artisan report on the work order row stays the summary the measures read."""
+
+    artisan_name: str = Field(..., min_length=1, max_length=200)
+    work_done: str = Field(..., min_length=1, max_length=4000)
+    cause_of_failure: Optional[str] = Field(default=None, max_length=2000)
+    time_work_started: Optional[str] = Field(default=None, max_length=8)
+    time_work_finished: Optional[str] = Field(default=None, max_length=8)
+    entry_date: Optional[str] = None  # YYYY-MM-DD; defaults to today (Harare) in the handler
+    artisan_sign: Optional[str] = Field(default=None, max_length=200_000)
+
+    @field_validator("artisan_name", "work_done")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("This field cannot be empty")
+        return v
+
+    @field_validator("cause_of_failure", "time_work_started", "time_work_finished", "artisan_sign")
+    @classmethod
+    def _blank_to_none(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        v = v.strip()
+        return v or None
+
+    @field_validator("entry_date")
+    @classmethod
+    def _valid_entry_date(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not str(v).strip():
+            return None
+        v = str(v).strip()
+        date.fromisoformat(v)  # ValueError becomes a 422 with the reason
+        return v
+
 # ==================== PPE MODELS (if not already separate) ====================
 class PPEIssueCreate(BaseModel):
     employee_name: str = Field(..., min_length=1)
@@ -1214,6 +1253,63 @@ async def add_work_order_comment(
     except Exception as e:
         logger.error(f"Error adding work order comment: {str(e)}")
         raise server_error(e, "Adding work order comment")
+
+
+@router.get("/work-orders/{work_order_id}/artisan-entries")
+async def get_work_order_artisan_entries(work_order_id: int, current_user: dict = Depends(get_current_user)):
+    """Artisan entries on a work order, oldest first (each artisan's own account)."""
+    try:
+        if viewer_scope(current_user) is not None:
+            parent = one_row(supabase.table("work_orders").select("*").eq("id", work_order_id).execute())
+            assert_row_visible(current_user, "work_orders", parent, detail="Work order not found")
+        resp = (
+            supabase.table("work_order_artisan_entries").select("*")
+            .eq("work_order_id", work_order_id)
+            .order("created_at").order("id")
+            .execute()
+        )
+        return rows(resp)
+    except Exception as e:
+        logger.error(f"Error fetching artisan entries: {str(e)}")
+        raise server_error(e, "Loading artisan entries")
+
+
+@router.post("/work-orders/{work_order_id}/artisan-entries", status_code=201)
+async def add_work_order_artisan_entry(
+    work_order_id: int,
+    entry: ArtisanEntryCreate,
+    current_user: dict = Depends(require_role("user")),
+):
+    """Record one artisan's work on a job. Append-only: entries are never edited
+    or deleted, and adding one never overwrites the summary artisan report."""
+    try:
+        wo = get_or_404(supabase, "work_orders", work_order_id, detail="Work order not found")
+        assert_row_visible(current_user, "work_orders", wo, detail="Work order not found")
+        resp = supabase.table("work_order_artisan_entries").insert({
+            "work_order_id": work_order_id,
+            "artisan_name": entry.artisan_name,
+            "work_done": entry.work_done,
+            "cause_of_failure": entry.cause_of_failure,
+            "time_work_started": entry.time_work_started,
+            "time_work_finished": entry.time_work_finished,
+            "entry_date": entry.entry_date or today_harare().isoformat(),
+            "artisan_sign": entry.artisan_sign,
+            "author_user_id": current_user.get("user_id"),
+        }).execute()
+        created = one_row(resp)
+        if created is None:
+            raise HTTPException(status_code=500, detail="Failed to save the artisan entry")
+        append_event(
+            supabase, entity="work_order", entity_id=work_order_id, action="artisan_entry",
+            user=current_user, entity_number=wo.get("work_order_number"),
+            note=f"{entry.artisan_name}: {entry.work_done[:400]}",
+        )
+        return created
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error adding artisan entry: {str(e)}")
+        raise server_error(e, "Adding artisan entry")
 
 
 @router.get("/work-orders/{work_order_id}/breakdown")
