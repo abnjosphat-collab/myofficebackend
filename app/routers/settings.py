@@ -68,7 +68,15 @@ async def write_report_targets(payload: dict, current_user: dict = Depends(requi
 
     def _save():
         merged = {**existing, **cleaned}
-        supabase.table(TABLE).upsert({"key": REPORT_TARGETS_KEY, "value": merged}).execute()
+        # Explicit update-or-insert (not upsert): identical result on every
+        # client, and the stored row is provably the merged value.
+        rows: list[Any] = list(
+            supabase.table(TABLE).select("key").eq("key", REPORT_TARGETS_KEY).execute().data or []
+        )
+        if rows:
+            supabase.table(TABLE).update({"value": merged}).eq("key", REPORT_TARGETS_KEY).execute()
+        else:
+            supabase.table(TABLE).insert({"key": REPORT_TARGETS_KEY, "value": merged}).execute()
         return merged
 
     return await run_in_threadpool(_save)

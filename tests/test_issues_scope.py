@@ -66,6 +66,9 @@ def _apply_or(rows, expr):
         elif part.endswith(".is.null"):
             col = part[: -len(".is.null")]
             kept += [r for r in rows if r.get(col) is None]
+        elif ".eq." in part:
+            col, val = part.split(".eq.", 1)
+            kept += [r for r in rows if str(r.get(col)).lower() == val.strip().lower()]
         else:  # pragma: no cover - unknown filter shape fails the test loudly
             raise AssertionError(f"unhandled or_ part: {part!r}")
     seen, out = set(), []

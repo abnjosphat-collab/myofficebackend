@@ -470,12 +470,20 @@ async def search_employees(
     search_by: str = Query("all", enum=["all", "name", "id", "id_number", "email"]),
     current_user: dict = Depends(get_current_user),
 ):
-    """Search employees by various fields."""
+    """Search employees by various fields. Name/all searches match token by
+    token (every token must match some field), so a full name in either
+    order finds the person - the shell search does the same."""
     try:
+        from app.document_rules import ilike_value, search_terms
+
         q = f"%{query}%"
+        tokens = search_terms(query) or [query]
         if search_by == "name":
-            r = supabase.table("employees").select("*") \
-                .or_(f"first_name.ilike.{q},last_name.ilike.{q}").execute()
+            r = supabase.table("employees").select("*")
+            for tok in tokens:
+                pattern = ilike_value(tok)
+                r = r.or_(f"first_name.ilike.{pattern},last_name.ilike.{pattern}")
+            r = r.execute()
         elif search_by == "id":
             r = supabase.table("employees").select("*").ilike("employee_id", q).execute()
         elif search_by == "id_number":
@@ -483,9 +491,13 @@ async def search_employees(
         elif search_by == "email":
             r = supabase.table("employees").select("*").ilike("email", q).execute()
         else:
-            r = supabase.table("employees").select("*") \
-                .or_(f"first_name.ilike.{q},last_name.ilike.{q},"
-                     f"employee_id.ilike.{q},id_number.ilike.{q}").execute()
+            r = supabase.table("employees").select("*")
+            for tok in tokens:
+                pattern = ilike_value(tok)
+                r = r.or_(f"first_name.ilike.{pattern},last_name.ilike.{pattern},"
+                          f"employee_id.ilike.{pattern},id_number.ilike.{pattern},"
+                          f"designation.ilike.{pattern}")
+            r = r.execute()
 
         rows = _data(r)
         if viewer_scope(current_user) is not None:

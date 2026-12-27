@@ -4,13 +4,30 @@
 # accounting) — every verb, including GET, is manager+ only.
 from typing import List, Optional
 from fastapi import Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from app.crud_router import CrudRouter
 from app.supabase_client import supabase
 from app.auth import get_current_user
 
 
-class TaskEventCreate(BaseModel):
+def _blank_to_none(value):
+    """'' (and whitespace-only) optional date/description fields mean
+    "not set". The columns are DATE/TIMESTAMPTZ/TEXT and Postgres rejects
+    '' for DATE (22P02), which used to fail the whole save with a generic
+    500. Strip it here so every client is safe, not only our form."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+class _BlankToNone(BaseModel):
+    @field_validator("description", "event_date", "due_date", "reminder_at", mode="before", check_fields=False)
+    @classmethod
+    def _strip_blank(cls, value):
+        return _blank_to_none(value)
+
+
+class TaskEventCreate(_BlankToNone):
     title: str
     description: Optional[str] = None
     task_type: str = "task"
@@ -21,7 +38,7 @@ class TaskEventCreate(BaseModel):
     priority: str = "Medium"
 
 
-class TaskEventUpdate(BaseModel):
+class TaskEventUpdate(_BlankToNone):
     title: Optional[str] = None
     description: Optional[str] = None
     task_type: Optional[str] = None

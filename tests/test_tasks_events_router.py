@@ -212,3 +212,73 @@ def test_reminder_at_is_part_of_create_and_update_models():
     assert created.model_dump()["reminder_at"] == "2026-12-26T07:00:00+00:00"
     updated = te.TaskEventUpdate(reminder_at=None)
     assert "reminder_at" in updated.model_dump(exclude_unset=True)  # explicit null clears the alarm
+
+
+# ─── Blank-date save contract (the 2026-12-27 "Could not save" incident) ────
+# The form used to send '' for blank Date/Due date; Postgres rejects '' for
+# DATE (22P02) and the whole create failed with a generic 500. The frontend
+# now sends null, and the models strip '' -> None as defence in depth so any
+# other client is safe too. These tests drive the REAL mounted router.
+
+def test_blank_strings_become_none_in_task_models():
+    created = te.TaskEventCreate(title="remind", description="  ", event_date="", due_date="", reminder_at="")
+    dumped = created.model_dump()
+    assert dumped["description"] is None
+    assert dumped["event_date"] is None
+    assert dumped["due_date"] is None
+    assert dumped["reminder_at"] is None
+    updated = te.TaskEventUpdate(due_date="")
+    assert updated.model_dump(exclude_unset=True) == {"due_date": None}  # explicit null clears
+
+
+def test_create_with_blank_dates_saves_and_round_trips(monkeypatch):
+    from tests.scope_harness import UNSCOPED, mount_router
+
+    store = {"tasks_events": []}
+    client = mount_router(monkeypatch, te, "/api/tasks-events", store)
+    client.as_user(UNSCOPED)
+    # The exact payload shape from the screenshot incident.
+    resp = client.post("/api/tasks-events", json={
+        "title": "remind", "description": "Test", "task_type": "Event",
+        "event_date": "", "due_date": "", "reminder_at": None,
+        "responsible_people": [], "priority": "Medium",
+    })
+    assert resp.status_code == 200, resp.text
+    row = store["tasks_events"][0]
+    assert row["title"] == "remind"
+    assert row.get("event_date") is None
+    assert row.get("due_date") is None
+    listed = client.get("/api/tasks-events").json()
+    assert [r["title"] for r in listed] == ["remind"]
+
+
+def test_create_persists_reminder_and_people_verbatim(monkeypatch):
+    from tests.scope_harness import UNSCOPED, mount_router
+
+    store = {"tasks_events": []}
+    client = mount_router(monkeypatch, te, "/api/tasks-events", store)
+    client.as_user(UNSCOPED)
+    resp = client.post("/api/tasks-events", json={
+        "title": "Call stores", "reminder_at": "2026-12-27T07:00:00+00:00",
+        "responsible_people": ["Josphat Dandira"], "event_date": "2026-12-28",
+    })
+    assert resp.status_code == 200, resp.text
+    row = store["tasks_events"][0]
+    assert row["reminder_at"] == "2026-12-27T07:00:00+00:00"
+    assert row["responsible_people"] == ["Josphat Dandira"]
+    assert row["event_date"] == "2026-12-28"
+
+
+def test_patch_blank_due_date_clears_it(monkeypatch):
+    from tests.scope_harness import UNSCOPED, mount_router
+
+    store = {"tasks_events": [{
+        "id": 7, "title": "Existing", "task_type": "task", "status": "pending",
+        "priority": "Medium", "event_date": "2026-12-28", "due_date": "2026-12-29",
+        "description": None, "reminder_at": None, "responsible_people": [],
+    }]}
+    client = mount_router(monkeypatch, te, "/api/tasks-events", store)
+    client.as_user(UNSCOPED)
+    resp = client.patch("/api/tasks-events/7", json={"due_date": ""})
+    assert resp.status_code == 200, resp.text
+    assert store["tasks_events"][0]["due_date"] is None
