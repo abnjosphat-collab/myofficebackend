@@ -16,6 +16,14 @@ import data lives in import snapshots, not here.
   the leave/overtime modules. Match against the current live Employees
   register, including temporary mine codes; timesheets use numeric database
   IDs. Never invent mine numbers or create employees from uncertain scans.
+  Where a source record carries the stable `employee_db_id` stamped at
+  create time (overtime always; leave since December 2026), that link is
+  preferred and the normalized code is only the fallback for older rows. A
+  mine number shared by two register rows never joins by code, and records
+  that match nobody are counted for the user, never silently dropped. A
+  Zimbabwe public holiday falling on a Sunday is also observed the following
+  Monday (Boxing Day on Monday extends to Tuesday); Easter Sunday is a paid
+  holiday like Easter Saturday.
 - **Source inclusion (every cycle):** include **all non-rejected** Leaves and
   Overtime records — approved, pending and unsigned alike. Inclusion never
   signs or approves a source record; source modules retain ownership of

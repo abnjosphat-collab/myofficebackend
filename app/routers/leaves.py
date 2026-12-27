@@ -12,7 +12,7 @@ from app.leave_days import calculate_total_days
 from app.errors import server_error
 from app.audit import decision_stamp, has_columns
 from app.concurrency import assert_unchanged, touch
-from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, filter_rows, person_ids_for, row_visible, stamp_create, viewer_scope
+from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, filter_rows, person_ids_for, register_employee_id, row_visible, stamp_create, viewer_scope
 from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, overlapping_leave
 from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, level_fields, next_level, resolve_designation
 import logging
@@ -85,6 +85,9 @@ class LeaveResponse(BaseModel):
     updated_at: Optional[datetime]
     notes: Optional[str]
     overtime_id: Optional[int] = None
+    # Stable register link stamped beside the mine number once the column exists (F-6 follow-up);
+    # the NEC timesheet join prefers it and falls back to the mine number for older rows.
+    employee_db_id: Optional[int] = None
     # Who decided it and when: stamped by the server from the signed-in session (columns exist once the integrity migration has run).
     approved_by: Optional[str] = None
     approved_at: Optional[datetime] = None
@@ -131,6 +134,14 @@ def get_supabase_data(response):
     return response
 
 _DECISION_COLUMNS = ("approved_by", "approved_at", "rejected_by", "rejected_at")
+
+
+def _employee_link_fields(employee_id: Any) -> Dict[str, Any]:
+    """Stable register id to stamp beside the mine number, once the column exists (pre-migration rows omit it)."""
+    if not has_columns(supabase, "leaves", ("employee_db_id",)):
+        return {}
+    db_id = register_employee_id(supabase, employee_id)
+    return {"employee_db_id": db_id} if db_id is not None else {}
 
 
 def _decision_fields(status: Any, user: Dict[str, Any]) -> Dict[str, Any]:
@@ -184,6 +195,7 @@ async def create_leave(leave: LeaveCreate, current_user: dict = Depends(get_curr
 
         if leave.overtime_id is not None:
             data_to_insert["overtime_id"] = leave.overtime_id
+        data_to_insert.update(_employee_link_fields(leave.employee_id))
         result = supabase.table("leaves").insert(data_to_insert).execute()
         created = one_row(result)
         if not created:
@@ -444,6 +456,9 @@ async def update_leave(leave_id: int, updated: LeaveUpdate, authorization: Optio
         if not data_to_update:
             return existing
 
+        if 'employee_id' in data_to_update and has_columns(supabase, "leaves", ("employee_db_id",)):
+            # Re-link (or clear a stale link) when the mine number itself changes.
+            data_to_update['employee_db_id'] = register_employee_id(supabase, data_to_update['employee_id'])
         data_to_update.update(_decision_fields(data_to_update.get('status'), current_user))
         touch(existing, data_to_update)
         result = supabase.table("leaves").update(data_to_update).eq("id", leave_id).execute()
