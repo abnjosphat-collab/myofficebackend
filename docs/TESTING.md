@@ -1,5 +1,8 @@
 # Testing (backend repo)
 
+**Scope:** backend repo commands and suites only. Frontend testing lives in
+`docs/TESTING.md` in the frontend repo (`motion-frontend`).
+
 MyOffice has **two independent test suites** (backend + frontend). Both are fast, need no live server, database, or Redis, and mock external services.
 
 ## This repo (pytest)

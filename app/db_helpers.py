@@ -60,7 +60,7 @@ def get_or_404(db, table: str, id_value: Any, *, id_col: str = "id", detail: str
         The matching database record.
 
     Raises:
-        HTTPException: If no matching record exists.
+        fastapi.HTTPException: If no matching record exists.
     """
     r = db.table(table).select("*").eq(id_col, id_value).execute()
     if not r.data:

@@ -1,5 +1,8 @@
 # Backend engineering standards
 
+**Scope:** this repository only. The frontend counterpart is
+`docs/ENGINEERING_STANDARDS.md` in the frontend repo (`motion-frontend`).
+
 **See also:** [PRODUCT.md](./PRODUCT.md) and workspace `docs/WORK_ORDERS.md` for work-order rules.
 
 Short, on purpose. Four rules, each pointing at a real example already in this
