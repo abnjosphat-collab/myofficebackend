@@ -191,16 +191,24 @@ class _Query:
         self._rows = inserted
         return self
 
-    def upsert(self, payload, on_conflict=None):
+    def upsert(self, payload, on_conflict=None, **kwargs):
+        # ignore_duplicates (used by ppe_order_list / notifications) is a
+        # production PostgREST option; the fake appends like a plain upsert
+        # and callers assert inclusion, not duplicate suppression.
         rows = payload if isinstance(payload, list) else [payload]
         table_rows = self._store.setdefault(self._table, [])
-        have = {r.get(on_conflict) for r in table_rows} if on_conflict else set()
+
+        def _key(row):
+            cols = [c.strip() for c in on_conflict.split(",")] if on_conflict else []
+            return tuple(row.get(c) for c in cols)
+
+        have = {_key(r) for r in table_rows} if on_conflict else set()
         inserted = []
         for p in rows:
-            if on_conflict and p.get(on_conflict) in have:
+            if on_conflict and _key(p) in have:
                 continue
             if on_conflict:
-                have.add(p.get(on_conflict))
+                have.add(_key(p))
             table_rows.append(dict(p))
             inserted.append(dict(p))
         self._rows = inserted

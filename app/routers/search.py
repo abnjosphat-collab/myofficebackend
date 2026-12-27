@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends, Query
 from starlette.concurrency import run_in_threadpool
 
 from app.auth import get_current_user
+from app.document_rules import ilike_value, search_terms
 from app.errors import server_error
-from app.scope import apply_list_scope, load_scope_subtree_ids, viewer_scope
+from app.scope import apply_list_scope, exclude_separate_departments, load_scope_subtree_ids, viewer_scope
 from app.supabase_client import supabase
 
 router = APIRouter()
@@ -30,6 +31,14 @@ def _term(q: str) -> str:
     return " ".join(cleaned.split()).strip()
 
 
+def _tokens(term: str) -> list[str]:
+    """The term as match tokens: every token must match somewhere (AND
+    across tokens), so a full name in either order — "Josphat Dandira" or
+    "Dandira Josphat" — finds the person. Reuses the documents search's
+    tokenizer (quoted phrases stay together, capped)."""
+    return search_terms(term) or [term]
+
+
 def _people(term: str, user: dict) -> list[dict]:
     """Active people matching the term, scoped as the personnel register is.
 
@@ -40,15 +49,25 @@ def _people(term: str, user: dict) -> list[dict]:
     Returns:
         Up to GROUP_LIMIT hits with label/sublabel for the shell search.
     """
-    query = (
-        supabase.table("employees")
-        .select("id,employee_id,first_name,last_name,designation,archived")
-        .or_(f"first_name.ilike.%{term}%,last_name.ilike.%{term}%,employee_id.ilike.%{term}%")
-        .order("last_name", desc=False)
-        .order("first_name", desc=False)
-        .limit(GROUP_LIMIT * 2)
+    query = supabase.table("employees").select(
+        "id,employee_id,first_name,last_name,designation,department,archived"
     )
+    # Every token must match some name part (full names in either order work).
+    for tok in _tokens(term):
+        pattern = ilike_value(tok)
+        query = query.or_(
+            f"first_name.ilike.{pattern},last_name.ilike.{pattern},"
+            f"employee_id.ilike.{pattern},designation.ilike.{pattern}"
+        )
+    # Archived rows never crowd out live ones: filtered in SQL, before LIMIT.
+    query = query.or_("archived.is.null,archived.eq.false")
     query = apply_list_scope(query, user, "employees")
+    if viewer_scope(user) is None:
+        # Parity with the register list: separate-department rows stay out
+        # of an unscoped viewer's results (they were leaking into shell
+        # search while the register itself hid them).
+        query = exclude_separate_departments(query)
+    query = query.order("last_name", desc=False).order("first_name", desc=False).limit(GROUP_LIMIT)
     rows = cast(list[dict], query.execute().data or [])
     out: list[dict] = []
     for row in rows:
@@ -56,7 +75,10 @@ def _people(term: str, user: dict) -> list[dict]:
             continue
         label = " ".join(p for p in [row.get("first_name"), row.get("last_name")] if p).strip()
         bits = [b for b in [row.get("employee_id"), row.get("designation")] if b]
-        out.append({"id": row.get("id"), "label": label, "sublabel": " · ".join(bits)})
+        out.append({
+            "id": row.get("id"), "label": label, "sublabel": " · ".join(bits),
+            "department": row.get("department"),
+        })
         if len(out) >= GROUP_LIMIT:
             break
     return out
@@ -72,13 +94,11 @@ def _equipment(term: str, user: dict) -> list[dict]:
     Returns:
         Up to GROUP_LIMIT hits with label/sublabel for the shell search.
     """
-    query = (
-        supabase.table("equipment")
-        .select("id,equipment_id,name,location,status")
-        .or_(f"name.ilike.%{term}%,equipment_id.ilike.%{term}%")
-        .order("name", desc=False)
-        .limit(GROUP_LIMIT)
-    )
+    query = supabase.table("equipment").select("id,equipment_id,name,location,status")
+    for tok in _tokens(term):
+        pattern = ilike_value(tok)
+        query = query.or_(f"name.ilike.{pattern},equipment_id.ilike.{pattern}")
+    query = query.order("name", desc=False).limit(GROUP_LIMIT)
     query = apply_list_scope(query, user, "equipment")
     rows = cast(list[dict], query.execute().data or [])
     out: list[dict] = []
@@ -102,10 +122,10 @@ def _documents(term: str, user: dict) -> list[dict]:
         supabase.table("documents")
         .select("id,name,ext,file_type,folder_ref")
         .is_("deleted_at", "null")
-        .ilike("name", f"%{term}%")
-        .order("name", desc=False)
-        .limit(GROUP_LIMIT)
     )
+    for tok in _tokens(term):
+        query = query.ilike("name", f"%{tok}%")
+    query = query.order("name", desc=False).limit(GROUP_LIMIT)
     scope = viewer_scope(user)
     if scope is not None:
         folder_ids = load_scope_subtree_ids(supabase, scope)
