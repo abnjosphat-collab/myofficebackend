@@ -285,6 +285,21 @@ def scope_person_ids_for(db: Any, scope: dict) -> dict[str, set]:
     return {"register": register, "db": db_ids, "names": names}
 
 
+def register_employee_id(db: Any, employee_number: Optional[str]) -> Optional[Any]:
+    """The register row id for an exact employee number, or None when absent or ambiguous.
+
+    Used to stamp the stable link beside the mine number (leaves.employee_db_id):
+    two register rows carrying the same number cannot be told apart, so no id is
+    stamped — the mine-number fallback (and its detector) keeps ownership visible.
+    """
+    number = str(employee_number or '').strip()
+    if not number:
+        return None
+    response = db.table("employees").select("id").eq("employee_id", number).limit(2).execute()
+    found = response.data or []
+    return found[0]["id"] if len(found) == 1 else None
+
+
 def employee_number_on_register(db: Any, employee_id: Optional[str]) -> bool:
     """True when the number is a proper employee (mine) number on the Employees register.
 

@@ -9,7 +9,7 @@ from app.aggregation import count_by
 from app.db_helpers import apply_date_range, fetch_all_pages, get_or_404
 from app.serialization import encode_json_fields, decode_json_fields
 from app.errors import server_error
-from app.concurrency import assert_unchanged
+from app.concurrency import CHANGED_MESSAGE, CREATED_SINCE_OPENED_MESSAGE, assert_unchanged
 from app.scope import apply_list_scope, assert_row_visible, filter_rows, person_ids_for, stamp_create, viewer_scope
 import logging
 
@@ -34,6 +34,10 @@ class TimesheetEntryCreate(BaseModel):
     overtime_periods: Optional[List[Dict[str, Any]]] = []
     callout_overtime_hours: float = 0
     callout_count: int = 0
+    # Open-time expectation (F-4): sent only by the day editor. Explicit null means
+    # "no saved row existed when the editor opened" — refuse if one exists now.
+    # Absent entirely keeps the legacy upsert behaviour for other callers.
+    expected_updated_at: Optional[str] = None
 
 class TimesheetEntryUpdate(BaseModel):
     start_time: Optional[str] = None
@@ -99,6 +103,8 @@ async def create_timesheet_entry(entry: TimesheetEntryCreate, current_user: dict
         
         # Convert to dict
         data_to_insert = entry.model_dump()
+        expected_updated_at = data_to_insert.pop('expected_updated_at', None)
+        sent_expectation = 'expected_updated_at' in entry.model_fields_set
         data_to_insert['date'] = data_to_insert['date'].isoformat()
         
         # Handle JSON fields
@@ -116,12 +122,22 @@ async def create_timesheet_entry(entry: TimesheetEntryCreate, current_user: dict
         existing_row = one_row(existing)
 
         if existing_row:
+            # Open-time expectation (F-4): an editor that opened the day empty must not
+            # silently overwrite a row someone else saved meanwhile; one that opened a
+            # saved row must still match the version it opened.
+            if sent_expectation:
+                if expected_updated_at in (None, ""):
+                    raise HTTPException(status_code=409, detail=CREATED_SINCE_OPENED_MESSAGE)
+                assert_unchanged(existing_row, expected_updated_at)
             # Update existing
             entry_id = existing_row["id"]
             response = supabase.table("timesheets").update(data_to_insert).eq("id", entry_id).execute()
             action = "updated"
             logger.info(f"Updated existing timesheet entry ID: {entry_id}")
         else:
+            if sent_expectation and expected_updated_at not in (None, ""):
+                # Expected the opened row to still exist; it has gone meanwhile.
+                raise HTTPException(status_code=409, detail=CHANGED_MESSAGE)
             # Create new
             response = supabase.table("timesheets").insert(data_to_insert).execute()
             action = "created"

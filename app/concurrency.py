@@ -12,6 +12,9 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException
 
 CHANGED_MESSAGE = "Someone else changed this record after you opened it. Reload it to see their changes, then make yours again."
+# The create-side twin: the editor opened the day empty (no saved row existed then),
+# but a row has appeared since — saving would silently overwrite it (F-4).
+CREATED_SINCE_OPENED_MESSAGE = "Someone else filled this day since you opened it. Reload to see their entry, then make yours again."
 
 
 def _moment(value: Any) -> Optional[datetime]:

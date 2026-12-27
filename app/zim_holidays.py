@@ -1,4 +1,8 @@
-# Zimbabwe public holidays — mirrors frontend/lib/zimHolidays.ts for leave-day counting.
+# Zimbabwe public holidays — mirrors frontend/lib/zimHolidays.ts.
+# Scope (F-7): the operational list behind leave working-day exclusion
+# (app/leave_days.py) and the PPE/tools working calendars. Both copies are pinned
+# to the same dates by tests/fixtures/zim_holidays_parity.json here and
+# lib/zimHolidays.fixture.json in the frontend repo (kept byte-identical).
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -40,6 +44,7 @@ def zim_holidays_for_year(year: int) -> dict[str, str]:
         f"{year}-02-21": "Robert Gabriel Mugabe National Youth Day",
         (easter - timedelta(days=2)).isoformat(): "Good Friday",
         (easter - timedelta(days=1)).isoformat(): "Easter Saturday",
+        easter.isoformat(): "Easter Sunday",
         (easter + timedelta(days=1)).isoformat(): "Easter Monday",
         f"{year}-04-18": "Independence Day",
         f"{year}-05-01": "Workers' Day",
@@ -55,6 +60,21 @@ def zim_holidays_for_year(year: int) -> dict[str, str]:
         f"{year}-12-25": "Christmas Day",
         f"{year}-12-26": "Boxing Day",
     }
+    # Act s2 provisos: a scheduled holiday falling on Sunday is also observed the
+    # following Monday (skipped when that Monday is itself scheduled, e.g. Easter
+    # Monday); Boxing Day falling on Monday extends to Tuesday. Owner-approved.
+    scheduled = set(holidays)
+    for date_str, name in list(holidays.items()):
+        d = date.fromisoformat(date_str)
+        if d.weekday() == 6:  # Sunday
+            monday = (d + timedelta(days=1)).isoformat()
+            if monday not in scheduled:
+                holidays[monday] = f"{name} (observed)"
+    boxing = date(year, 12, 26)
+    if boxing.weekday() == 0:  # Monday
+        tuesday = (boxing + timedelta(days=1)).isoformat()
+        if tuesday not in scheduled:
+            holidays[tuesday] = "Boxing Day (observed)"
     return holidays
 
 
