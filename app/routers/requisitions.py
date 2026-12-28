@@ -46,6 +46,150 @@ class RequisitionUpdate(BaseModel):
     # Optimistic concurrency: the updated_at the editor opened (popped before every write).
     expected_updated_at: Optional[str] = None
 
+# ============= Sage references (companion lookup records) =============
+# A Sage reference is a lookup record, not a procurement requisition: it has no
+# line items, cost or workflow status, so it lives in its own table behind this
+# router instead of faking requisition fields. The Sage number is globally
+# unique (normalised trim+upper, enforced by a partial unique index in
+# supabase_migration_sage_references_2026-12-28.sql); the signed flag is only
+# the clerk's observation, distinct from any signature or procurement status.
+class SageReferenceCreate(BaseModel):
+    requester_employee_db_id: int
+    items_text: str
+    sage_number: str
+    signed: bool = False
+
+class SageReferenceUpdate(BaseModel):
+    requester_employee_db_id: Optional[int] = None
+    items_text: Optional[str] = None
+    sage_number: Optional[str] = None
+    signed: Optional[bool] = None
+    expected_updated_at: Optional[str] = None
+
+def _sage_norm(value: str) -> str:
+    return (value or "").strip().upper()
+
+def _sage_person(db_id: int) -> dict:
+    resp = supabase.table("employees").select("id, employee_id, first_name, last_name, name, section, department").eq("id", db_id).execute()
+    person = one_row(resp)
+    if person is None:
+        raise HTTPException(status_code=422, detail="That requester is not on the Personnel register.")
+    name = (person.get("name") or "").strip() or " ".join(p for p in [person.get("first_name"), person.get("last_name")] if p).strip()
+    return {
+        "requester_employee_db_id": person["id"],
+        "requester_employee_id": person.get("employee_id") or "",
+        "requester_name": name,
+        "requester_section": person.get("section") or person.get("department") or "",
+    }
+
+def _sage_conflict(sage_number: str, exclude_id: Optional[int] = None) -> Optional[dict]:
+    q = supabase.table("requisition_sage_references").select("id, sage_number, requester_name").ilike("sage_number", sage_number.strip())
+    if exclude_id is not None:
+        q = q.neq("id", exclude_id)
+    found = one_row(q.execute())
+    if found is not None and _sage_norm(found.get("sage_number") or "") == _sage_norm(sage_number):
+        return found
+    return None
+
+@router.get("/sage-references/check")
+async def check_sage_reference(sage_number: str, current_user: dict = Depends(get_current_user)):
+    try:
+        found = _sage_conflict(sage_number)
+        if found is None:
+            return {"exists": False}
+        return {"exists": True, "id": found["id"], "sage_number": found.get("sage_number"), "requester_name": found.get("requester_name")}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Checking Sage reference")
+
+@router.get("/sage-references")
+async def get_sage_references(search: Optional[str] = None, signed: Optional[bool] = None, current_user: dict = Depends(get_current_user)):
+    try:
+        q = supabase.table("requisition_sage_references").select("*")
+        if signed is not None:
+            q = q.eq("signed", signed)
+        q = apply_list_scope(q, current_user, "requisition_sage_references")
+        result = rows(q.order("created_at", desc=True).limit(200).execute())
+        if search:
+            needle = search.strip().lower()
+            result = [r for r in result if needle in " ".join(str(r.get(k) or "") for k in ("requester_name", "requester_employee_id", "sage_number", "items_text")).lower()]
+        return result
+    except Exception as e:
+        raise server_error(e, "Loading Sage references")
+
+@router.post("/sage-references")
+async def create_sage_reference(body: SageReferenceCreate, current_user: dict = Depends(get_current_user)):
+    try:
+        items_text = (body.items_text or "").strip()
+        sage_number = (body.sage_number or "").strip()
+        if not items_text:
+            raise HTTPException(status_code=422, detail="Enter the items or the reason for the request.")
+        if not sage_number:
+            raise HTTPException(status_code=422, detail="Paste the requisition number issued by Sage.")
+        if _sage_conflict(sage_number) is not None:
+            raise HTTPException(status_code=409, detail=f"Sage requisition '{sage_number}' is already recorded. Find it in the list instead of adding it again.")
+        now = datetime.utcnow().isoformat()
+        data = {
+            **_sage_person(body.requester_employee_db_id),
+            "items_text": items_text,
+            "sage_number": sage_number,
+            "signed": bool(body.signed),
+            "created_by": current_user.get("name") or current_user.get("email") or "",
+            "created_at": now,
+            "updated_at": now,
+        }
+        created = one_row(supabase.table("requisition_sage_references").insert(data).execute())
+        if created is None:
+            raise HTTPException(status_code=500, detail="Failed to save the Sage reference")
+        return created
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Saving Sage reference")
+
+@router.patch("/sage-references/{ref_id}")
+async def update_sage_reference(ref_id: int, update: SageReferenceUpdate, current_user: dict = Depends(get_current_user)):
+    try:
+        existing = get_or_404(supabase, "requisition_sage_references", ref_id, detail="Sage reference not found")
+        assert_row_visible(current_user, "requisition_sage_references", existing, detail="Sage reference not found")
+        update_data = update.model_dump(exclude_unset=True)
+        assert_unchanged(existing, update_data.pop("expected_updated_at", None))
+        if update_data.get("sage_number") is not None:
+            sage_number = str(update_data["sage_number"]).strip()
+            if not sage_number:
+                raise HTTPException(status_code=422, detail="Paste the requisition number issued by Sage.")
+            if _sage_conflict(sage_number, exclude_id=ref_id) is not None:
+                raise HTTPException(status_code=409, detail=f"Sage requisition '{sage_number}' is already recorded.")
+            update_data["sage_number"] = sage_number
+        if update_data.get("items_text") is not None:
+            update_data["items_text"] = str(update_data["items_text"]).strip()
+            if not update_data["items_text"]:
+                raise HTTPException(status_code=422, detail="Enter the items or the reason for the request.")
+        if update_data.get("requester_employee_db_id") is not None:
+            update_data.update(_sage_person(int(update_data["requester_employee_db_id"])))
+        if viewer_scope(current_user) is not None:
+            assert_row_visible(current_user, "requisition_sage_references", {**existing, **update_data}, detail="Sage reference not found")
+        update_data["updated_at"] = datetime.utcnow().isoformat()
+        supabase.table("requisition_sage_references").update(update_data).eq("id", ref_id).execute()
+        return one_row(supabase.table("requisition_sage_references").select("*").eq("id", ref_id).execute())
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Updating Sage reference")
+
+@router.delete("/sage-references/{ref_id}")
+async def delete_sage_reference(ref_id: int, current_user: dict = Depends(require_role('manager'))):
+    try:
+        doomed = get_or_404(supabase, "requisition_sage_references", ref_id, detail="Sage reference not found")
+        assert_row_visible(current_user, "requisition_sage_references", doomed, detail="Sage reference not found")
+        supabase.table("requisition_sage_references").delete().eq("id", ref_id).execute()
+        return {"success": True, "message": "Sage reference deleted successfully"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise server_error(e, "Deleting Sage reference")
+
 # ============= HEALTH CHECK =============
 @router.get("/health")
 async def health_check(response: Response):

@@ -24,7 +24,8 @@ EXPECTED_ROUTER_KEYS = {
     # second loop (explicit prefix/tags)
     "spares", "daily_reports", "breakdowns", "noticeboard", "availability",
     "employees", "search", "admin", "timesheets", "nec_timesheet_import",
-    "artisan_timesheets", "requisitions", "schedules", "equipment",
+    "artisan_timesheets", "requisitions", "completion_works", "visitor_passes", "holiday_coverage",
+    "schedules", "equipment",
     "maintenance", "cmms", "issues", "tools_workspace",
     "tools_workspace_set_types", "drivers", "vehicles", "checklists",
     "leave_plans", "notifications", "emaint_import", "lookup_lists",
