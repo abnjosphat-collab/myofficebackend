@@ -113,3 +113,48 @@ async def test_visitor_signed_filing_needs_copy_ref(fake):
     with pytest.raises(HTTPException) as exc:
         await update_visitor_pass(1, VisitorPassUpdate(status="signed_filed"), current_user=USER)
     assert exc.value.status_code == 422
+
+
+def _pass(status):
+    return {"id": 1, "pass_ref": "VP-2026-0001", "visitor_name": "John Visitor", "host_employee_db_id": 7,
+            "visit_date": "2026-12-28", "time_in": "08:00", "status": status,
+            "signed_copy_ref": "VP-2026-0001 signed.pdf", "updated_at": "2026-12-01T00:00:00"}
+
+
+async def test_visitor_lifecycle_only_moves_forward(fake):
+    # draft -> signed_filed directly, and issued -> closed skipping the filing, are both refused.
+    fake["responses"] = {"visitor_passes": [[_pass("draft")]]}
+    with pytest.raises(HTTPException) as exc:
+        await update_visitor_pass(1, VisitorPassUpdate(status="signed_filed", signed_copy_ref="x.pdf"), current_user=USER)
+    assert exc.value.status_code == 409
+    fake["responses"] = {"visitor_passes": [[_pass("issued")]]}
+    with pytest.raises(HTTPException) as exc:
+        await update_visitor_pass(1, VisitorPassUpdate(status="closed"), current_user=USER)
+    assert exc.value.status_code == 409
+
+
+async def test_visitor_signed_pass_can_be_closed_but_not_edited(fake):
+    fake["responses"] = {"visitor_passes": [[_pass("signed_filed")], [], [{"id": 1, "status": "closed"}]]}
+    out = await update_visitor_pass(1, VisitorPassUpdate(status="closed"), current_user=USER)
+    assert out["status"] == "closed"
+    fake["responses"] = {"visitor_passes": [[_pass("signed_filed")]]}
+    with pytest.raises(HTTPException) as exc:
+        await update_visitor_pass(1, VisitorPassUpdate(purpose="Changed"), current_user=USER)
+    assert exc.value.status_code == 409
+    fake["responses"] = {"visitor_passes": [[_pass("closed")]]}
+    with pytest.raises(HTTPException) as exc:
+        await update_visitor_pass(1, VisitorPassUpdate(purpose="Changed"), current_user=USER)
+    assert exc.value.status_code == 409
+
+
+async def test_visitor_create_keeps_time_out(fake):
+    fake["responses"] = {
+        "visitor_passes": [[], [{"id": 1, "pass_ref": "VP-2026-0001"}]],
+        "employees": [[PERSON]],
+    }
+    await create_visitor_pass(
+        VisitorPassCreate(visitor_name="John Visitor", host_employee_db_id=7, visit_date="2026-12-28", time_in="08:00", time_out="16:30"),
+        current_user=USER,
+    )
+    insert = [c for c in fake["calls"] if c["table"] == "visitor_passes" and c["op"] == "insert"][0]["payload"]
+    assert insert["time_out"] == "16:30"

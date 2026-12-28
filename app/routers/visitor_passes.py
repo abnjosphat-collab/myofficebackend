@@ -20,7 +20,9 @@ from app.supabase_client import supabase, rows, one_row
 
 router = APIRouter()
 
-STATUSES = ("draft", "issued", "signed_filed")
+STATUSES = ("draft", "issued", "signed_filed", "closed")
+# The lifecycle only moves forward: draft -> issued -> signed copy filed -> closed.
+NEXT_STATUSES = {"draft": {"issued"}, "issued": {"signed_filed"}, "signed_filed": {"closed"}, "closed": set()}
 TABLE = "visitor_passes"
 
 
@@ -31,6 +33,7 @@ class VisitorPassCreate(BaseModel):
     purpose: str = ""
     visit_date: str
     time_in: str = ""
+    time_out: str = ""
     revision_of: Optional[int] = None
 
 
@@ -49,7 +52,7 @@ class VisitorPassUpdate(BaseModel):
 
 def _valid_status(value: str) -> str:
     if value not in STATUSES:
-        raise HTTPException(status_code=422, detail="Status must be draft, issued or signed copy filed.")
+        raise HTTPException(status_code=422, detail="Status must be draft, issued, signed copy filed or closed.")
     return value
 
 
@@ -119,7 +122,7 @@ async def create_visitor_pass(body: VisitorPassCreate, current_user: dict = Depe
             "purpose": (body.purpose or "").strip(),
             "visit_date": _validate_visit_date(body.visit_date),
             "time_in": (body.time_in or "").strip(),
-            "time_out": "",
+            "time_out": (body.time_out or "").strip(),
             "status": "draft",
             "signed_copy_ref": "",
             "revision_of": body.revision_of,
@@ -146,12 +149,19 @@ async def update_visitor_pass(pass_id: int, update: VisitorPassUpdate, current_u
         expected = update_data.pop("expected_updated_at", None)
         if expected is not None and existing.get("updated_at") != expected:
             raise HTTPException(status_code=409, detail="This pass changed since you opened it. Reopen it and try again.")
-        if existing.get("status") == "signed_filed" and update_data:
-            raise HTTPException(status_code=409, detail="A filed signed pass is preserved. Prepare a revision instead of editing it.")
         if "status" in update_data:
             update_data["status"] = _valid_status(update_data["status"])
-            if update_data["status"] == "signed_filed" and not (update_data.get("signed_copy_ref") or existing.get("signed_copy_ref") or "").strip():
-                raise HTTPException(status_code=422, detail="File the signed copy in Documents first, then record its reference.")
+        current_status = existing.get("status") or "draft"
+        closing = set(update_data) == {"status"} and update_data.get("status") == "closed"
+        if current_status == "signed_filed" and update_data and not closing:
+            raise HTTPException(status_code=409, detail="A filed signed pass is preserved. Prepare a revision instead of editing it.")
+        if current_status == "closed" and update_data:
+            raise HTTPException(status_code=409, detail="A closed gate pass is preserved. Prepare a revision instead of editing it.")
+        requested = update_data.get("status")
+        if requested and requested != current_status and requested not in NEXT_STATUSES.get(current_status, set()):
+            raise HTTPException(status_code=409, detail="A gate pass moves draft, then issued, then signed copy filed, then closed.")
+        if update_data.get("status") == "signed_filed" and current_status == "issued" and not (update_data.get("signed_copy_ref") or existing.get("signed_copy_ref") or "").strip():
+            raise HTTPException(status_code=422, detail="File the signed copy in Documents first, then record its reference.")
         if existing.get("status") == "issued" and update_data:
             # Once issued for signatures, identity fields are frozen.
             frozen = [k for k in ("visitor_name", "host_employee_db_id", "visit_date", "time_in") if k in update_data and str(update_data[k]) != str(existing.get(k, ""))]
