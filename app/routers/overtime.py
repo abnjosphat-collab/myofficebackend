@@ -7,7 +7,7 @@ from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase, rows
 from app.auth import get_current_user, require_role, require_role_if_status_in
 from app.clock import now_harare
-from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, future_time_message, neighbour_dates
+from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, future_time_message, neighbour_dates, time_window
 from app.audit import decision_stamp, has_columns
 from app.leave_conflicts import conflict_message as leave_conflict_message, overlapping_leave
 from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, level_fields, next_level, resolve_designation
@@ -17,6 +17,7 @@ from app.scope import apply_list_scope, assert_row_visible, employee_number_on_r
 from app.serialization import encode_json_fields, decode_json_fields
 from app.errors import server_error
 import logging
+import threading
 from datetime import date, datetime
 import re
 
@@ -83,6 +84,58 @@ class OvertimeCreate(BaseModel):
     @validator('cost_centre')
     def normalize_cost_centre(cls, v):
         return (v or '').strip() or 'Engineering'
+
+class BulkCreatePerson(BaseModel):
+    # One person's identity + own details in a bulk save. `ref` is the client's
+    # echo key so outcomes map back without trusting names. Position is checked
+    # per person by the worker (an empty one fails only that person), so it
+    # carries no min_length here.
+    ref: Optional[str] = None
+    employee_name: str = Field(..., min_length=1)
+    employee_id: Optional[str] = None
+    employee_db_id: Optional[int] = Field(default=None, gt=0)
+    position: str = ""
+    department: Optional[str] = None
+    contact_number: Optional[str] = None
+    emergency_contact: Optional[str] = None
+
+
+class BulkCreateRequest(BaseModel):
+    # Shared shift for the whole crew, saved with per-person reconciliation:
+    # missing valid requests are created, matching existing ones are reported
+    # already saved untouched, genuine conflicts come back for review. The
+    # single-create contract above is unchanged.
+    date: str
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    hours: Optional[float] = Field(None, gt=0, le=24)
+    overtime_type: str
+    planning_status: Optional[str] = None
+    payout_method: Optional[str] = None
+    cost_centre: str = "Engineering"
+    reason: Optional[str] = None
+    notes: Optional[str] = None
+    spares_used: Optional[List[Dict[str, Any]]] = None
+    people: List[BulkCreatePerson] = Field(..., min_length=1)
+
+    @validator('cost_centre')
+    def normalize_cost_centre(cls, v):
+        return (v or '').strip() or 'Engineering'
+
+
+class BulkCreateOutcomeOut(BaseModel):
+    ref: str
+    employee_name: str
+    outcome: str  # saved | already_saved | needs_review | failed | uncertain
+    record: Optional[Dict[str, Any]] = None
+    existing: Optional[Dict[str, Any]] = None
+    reason: Optional[str] = None
+
+
+class BulkCreateResponseOut(BaseModel):
+    outcomes: List[BulkCreateOutcomeOut]
+    counts: Dict[str, int]
+
 
 class BulkStatusUpdate(BaseModel):
     # Who approved or rejected, and when, is stamped by the server from the signed-in session: the browser may send
@@ -347,30 +400,37 @@ async def create_overtime(overtime: OvertimeCreate, current_user: dict = Depends
     return await run_in_threadpool(_create_overtime, overtime, current_user)
 
 
+def _resolve_person_link(employee_id, employee_db_id, employee_name, current_user):
+    """Authoritative identity for a save: scope-stamp first (as the single
+    create always has), then resolve a register id to its mine number and
+    register name. Raises HTTPException for an unusable reference."""
+    person_link: dict[str, Any] = {"employee_id": employee_id}
+    if viewer_scope(current_user) is not None:
+        if employee_db_id is not None:
+            person_link["employee_db_id"] = employee_db_id
+        stamp_create(current_user, "overtime", person_link, supabase, person_ids_for(supabase, current_user))
+    if employee_db_id is not None:
+        if not _employee_link_available():
+            raise HTTPException(503, detail="Saving overtime without a mine number is temporarily unavailable.")
+        employees = rows(supabase.table("employees").select("id,employee_id,first_name,last_name,archived")
+                         .eq("id", employee_db_id).limit(1).execute())
+        if not employees or employees[0].get("archived"):
+            raise HTTPException(422, detail="Pick an active employee from the employee register.")
+        mine_number = employees[0].get("employee_id") or None
+        if employee_id and employee_id != mine_number:
+            raise HTTPException(422, detail="The mine number does not belong to the selected employee.")
+        person = employees[0]
+        person_link = {"employee_id": mine_number, "employee_db_id": person["id"]}
+        employee_name = " ".join(f"{person.get('first_name') or ''} {person.get('last_name') or ''}".split()) or employee_name
+    return person_link, employee_name
+
+
 def _create_overtime(overtime: OvertimeCreate, current_user: dict):
     """Perform one save, preserving actor context and never replaying an uncertain write."""
     attempted_insert = None
     try:
-        person_link: dict[str, Any] = {"employee_id": overtime.employee_id}
-        scoped = viewer_scope(current_user) is not None
-        if scoped:
-            if overtime.employee_db_id is not None:
-                person_link["employee_db_id"] = overtime.employee_db_id
-            stamp_create(current_user, "overtime", person_link, supabase, person_ids_for(supabase, current_user))
-        employee_name = overtime.employee_name
-        if overtime.employee_db_id is not None:
-            if not _employee_link_available():
-                raise HTTPException(503, detail="Saving overtime without a mine number is temporarily unavailable.")
-            employees = rows(supabase.table("employees").select("id,employee_id,first_name,last_name,archived")
-                             .eq("id", overtime.employee_db_id).limit(1).execute())
-            if not employees or employees[0].get("archived"):
-                raise HTTPException(422, detail="Pick an active employee from the employee register.")
-            mine_number = employees[0].get("employee_id") or None
-            if overtime.employee_id and overtime.employee_id != mine_number:
-                raise HTTPException(422, detail="The mine number does not belong to the selected employee.")
-            person = employees[0]
-            person_link = {"employee_id": mine_number, "employee_db_id": person["id"]}
-            employee_name = " ".join(f"{person.get('first_name') or ''} {person.get('last_name') or ''}".split()) or employee_name
+        person_link, employee_name = _resolve_person_link(
+            overtime.employee_id, overtime.employee_db_id, overtime.employee_name, current_user)
         logger.info(f"Creating overtime for: {overtime.employee_name}")
 
         # Overtime can only be recorded for time already reached on the site clock; the browser mirrors this, the server decides.
@@ -453,6 +513,239 @@ def _committed_overtime(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str,
     except Exception:
         logger.warning("Could not reconcile the uncertain overtime insert", exc_info=True)
     return None
+
+# ---------- POST bulk create with reconciliation ----------
+# One submit for a whole crew: save only the missing valid requests, report
+# matching existing ones as already saved (untouched), and keep genuine
+# conflicts for review. The server decides from current records; the
+# browser's loaded list is advisory only. See DESIGN.md beside the brief.
+
+_BULK_CREATE_LOCK = threading.Lock()
+
+
+def _norm_reason(value) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _effective_hours(hours_value, window):
+    if hours_value is not None:
+        try:
+            return float(hours_value)
+        except (TypeError, ValueError):
+            return None
+    if window is not None:
+        return (window[1] - window[0]) / 60.0
+    return None
+
+
+def _materials_match(existing, existing_window, overtime_type, cost_centre, planning_status,
+                     payout_method, reason, submitted_hours, submitted_window) -> bool:
+    """Whether an existing timed request means the same shift as the submission:
+    same window (checked by the caller) plus the same meaningful details."""
+    if str(existing.get("overtime_type") or "").strip() != str(overtime_type or "").strip():
+        return False
+    if (str(existing.get("cost_centre") or "").strip() or "Engineering") != (str(cost_centre or "").strip() or "Engineering"):
+        return False
+    if (existing.get("planning_status") or None) != (planning_status or None):
+        return False
+    if (existing.get("payout_method") or None) != (payout_method or None):
+        return False
+    if _norm_reason(existing.get("reason")) != _norm_reason(reason):
+        return False
+    theirs = _effective_hours(existing.get("hours"), existing_window)
+    mine = _effective_hours(submitted_hours, submitted_window)
+    return theirs is not None and mine is not None and abs(theirs - mine) < 1e-9
+
+
+def _existing_summary(row) -> Dict[str, Any]:
+    return {
+        "id": row.get("id"), "employee_name": row.get("employee_name"), "date": row.get("date"),
+        "start_time": row.get("start_time"), "end_time": row.get("end_time"),
+        "hours": row.get("hours"), "status": row.get("status"),
+        "overtime_type": row.get("overtime_type"),
+    }
+
+
+def _bulk_outcome(ref, name, outcome, record=None, existing=None, reason=None):
+    return {"ref": ref, "employee_name": name, "outcome": outcome,
+            "record": record, "existing": existing, "reason": reason}
+
+
+def _bulk_candidates(person_link, dates):
+    """This person's requests on the given dates, by either identity column.
+    Two narrow queries (never the whole register), merged by id."""
+    cols = _link_columns(
+        "id,employee_name,date,start_time,end_time,hours,status,overtime_type,"
+        "cost_centre,planning_status,payout_method,reason,applied_date")
+    found: Dict[Any, Dict[str, Any]] = {}
+    queries = []
+    if person_link.get("employee_db_id") is not None and _employee_link_available():
+        queries.append(("employee_db_id", person_link["employee_db_id"]))
+    if person_link.get("employee_id"):
+        queries.append(("employee_id", person_link["employee_id"]))
+    for col, val in queries:
+        for row in rows(supabase.table("overtime").select(cols).eq(col, val).in_("date", dates).execute()):
+            found[row.get("id")] = row
+    return list(found.values())
+
+
+@router.post("/bulk-create", response_model=BulkCreateResponseOut)
+async def bulk_create_overtime(body: BulkCreateRequest, current_user: dict = Depends(get_current_user)):
+    """Reconcile and save a crew's overtime in one request (see _bulk_create_overtime)."""
+    return await run_in_threadpool(_bulk_create_overtime, body, current_user)
+
+
+def _bulk_create_overtime(body: BulkCreateRequest, current_user: dict):
+    # Shared shape first: a batch-wide problem refuses before any write.
+    try:
+        day = date.fromisoformat(str(body.date)[:10])
+    except ValueError:
+        raise HTTPException(422, detail="Give a valid work date.")
+    start, end = body.start_time, body.end_time
+    if bool(start) != bool(end):
+        raise HTTPException(422, detail="Give both a start and an end time.")
+    if start and str(start)[:5] == str(end)[:5]:
+        raise HTTPException(422, detail="The start and end time are the same, so no hours were worked.")
+    timed = bool(start and end)
+    if not timed and body.hours is None:
+        raise HTTPException(422, detail="Provide either start_time and end_time, or hours directly.")
+    future = _future_refusal(body.date, start if timed else None, end if timed else None)
+    if future:
+        raise HTTPException(422, detail=future)
+    person_ids = person_ids_for(supabase, current_user) if viewer_scope(current_user) is not None else None
+    outcomes = [
+        _bulk_create_person(body, person, index, current_user, person_ids, timed, day)
+        for index, person in enumerate(body.people)
+    ]
+    counts = {"saved": 0, "already_saved": 0, "needs_review": 0, "failed": 0, "uncertain": 0}
+    for outcome in outcomes:
+        counts[outcome["outcome"]] += 1
+    return {"outcomes": outcomes, "counts": counts}
+
+
+def _bulk_create_person(body, person, index, current_user, person_ids, timed, day):
+    ref = person.ref or person.employee_id or (f"row:{person.employee_db_id}" if person.employee_db_id else str(index))
+    name = person.employee_name
+    attempted = None
+    try:
+        if not (person.position or "").strip():
+            return _bulk_outcome(ref, name, "failed", reason="Give the position for this person.")
+        if not (person.employee_db_id or (person.employee_id or "").strip()):
+            return _bulk_outcome(ref, name, "failed", reason="Pick an employee or enter their mine number.")
+        person_link, name = _resolve_person_link(
+            person.employee_id or None, person.employee_db_id, person.employee_name, current_user)
+        dates = neighbour_dates(body.date) if timed else [day.isoformat()]
+        with _BULK_CREATE_LOCK:
+            candidates = _bulk_candidates(person_link, dates)
+            live = [r for r in candidates if str(r.get("status") or "pending").lower() not in INACTIVE_STATUSES]
+            visible, hidden = [], []
+            for row in live:
+                (visible if row_visible(current_user, "overtime", row, supabase, person_ids) else hidden).append(row)
+
+            if timed:
+                mine_window = time_window(body.date, body.start_time, body.end_time)
+                equivalent = overlap = None
+                for row in visible:
+                    window = time_window(row.get("date"), row.get("start_time"), row.get("end_time"))
+                    if window is None or mine_window is None:
+                        continue
+                    if mine_window[0] < window[1] and window[0] < mine_window[1]:
+                        if overlap is None:
+                            overlap = row
+                        if window == mine_window and _materials_match(
+                                row, window, body.overtime_type, body.cost_centre, body.planning_status,
+                                body.payout_method, body.reason, None, mine_window):
+                            equivalent = row
+                            break
+                hidden_clash = any(
+                    (lambda w: w is not None and mine_window is not None
+                     and mine_window[0] < w[1] and w[0] < mine_window[1])(
+                        time_window(r.get("date"), r.get("start_time"), r.get("end_time")))
+                    for r in hidden)
+                if equivalent is not None:
+                    return _bulk_outcome(ref, name, "already_saved",
+                                         record=_overtime_row(equivalent),
+                                         existing=_existing_summary(equivalent))
+                if overlap is not None:
+                    same_window = time_window(overlap.get("date"), overlap.get("start_time"), overlap.get("end_time")) == mine_window
+                    reason = (f"{name} already has overtime at this time with different details "
+                              f"(request #{overlap.get('id')}) — review it before saving another.")
+                    if not same_window:
+                        reason = conflict_message(overlap)
+                    return _bulk_outcome(ref, name, "needs_review",
+                                         existing=_existing_summary(overlap), reason=reason)
+                if hidden_clash:
+                    return _bulk_outcome(ref, name, "needs_review",
+                                         reason="This person already has overtime covering this time. "
+                                                "Ask a manager to check the existing request.")
+            else:
+                def _ambiguous(row) -> bool:
+                    if row.get("start_time") or row.get("end_time"):
+                        return False
+                    if str(row.get("date") or "")[:10] != day.isoformat():
+                        return False
+                    try:
+                        return row.get("hours") is not None and float(row["hours"]) == float(body.hours)
+                    except (TypeError, ValueError):
+                        return False
+
+                ambiguous = next((r for r in visible if _ambiguous(r)), None)
+                if ambiguous is not None:
+                    return _bulk_outcome(
+                        ref, name, "needs_review", existing=_existing_summary(ambiguous),
+                        reason=f"{name} already has a {body.hours:g} hours-only request on {body.date} "
+                               f"(request #{ambiguous.get('id')}). Equal hours do not prove it is the "
+                               f"same shift — review it before saving another.")
+                if any(_ambiguous(r) for r in hidden):
+                    return _bulk_outcome(ref, name, "needs_review",
+                                         reason="This person already has a request for these hours on this date. "
+                                                "Ask a manager to check the existing request.")
+
+            data_to_insert = {
+                "employee_name": name,
+                **person_link,
+                "position": person.position,
+                "department": person.department,
+                "cost_centre": body.cost_centre,
+                "overtime_type": body.overtime_type,
+                "planning_status": body.planning_status,
+                "payout_method": body.payout_method,
+                "date": body.date,
+                "start_time": body.start_time if timed else None,
+                "end_time": body.end_time if timed else None,
+                "hours": None if timed else body.hours,
+                "reason": body.reason,
+                "contact_number": person.contact_number,
+                "emergency_contact": person.emergency_contact,
+                "notes": body.notes,
+                "spares_used": body.spares_used or [],
+                "status": "pending",
+                "applied_date": datetime.utcnow().isoformat(),
+            }
+            data_to_insert = encode_json_fields(data_to_insert, ['spares_used'])
+            attempted = data_to_insert
+            response = supabase.table("overtime").insert(data_to_insert).execute()
+        if hasattr(response, 'data') and response.data:
+            return _bulk_outcome(ref, name, "saved", record=_overtime_row(rows(response)[0]))
+        logger.error("Bulk overtime insert returned no row for ref %s", ref)
+        return _bulk_outcome(ref, name, "uncertain",
+                             reason="The save could not be confirmed. Check the overtime list before retrying.")
+    except HTTPException as e:
+        return _bulk_outcome(ref, name, "failed", reason=str(e.detail))
+    except httpx.TransportError:
+        if attempted is not None:
+            recovered = _committed_overtime(attempted)
+            if recovered is not None:
+                return _bulk_outcome(ref, name, "saved", record=recovered)
+        return _bulk_outcome(ref, name, "uncertain",
+                             reason="The save could not be confirmed. Check the overtime list before retrying.")
+    except Exception:
+        logger.exception("Bulk overtime save failed for ref %s", ref)
+        if attempted is not None:
+            return _bulk_outcome(ref, name, "uncertain",
+                                 reason="The save could not be confirmed. Check the overtime list before retrying.")
+        return _bulk_outcome(ref, name, "failed", reason="This request could not be checked or saved.")
+
 
 # POST bulk approve/reject — one request instead of N sequential PATCHes from the browser.
 @router.post("/bulk-status", response_model=BulkStatusResponse)

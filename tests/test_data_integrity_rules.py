@@ -93,6 +93,7 @@ OVERLAP_EXEMPT = {
     "timesheets.py": "one entry per person per day (unique on employee and date); start/end are the hours within that one day",
     "daily_reports.py": "call-out times inside one daily report; a report is not a claim on someone's time",
     "contractors.py": "a contractor can run several jobs at once; jobs are not a person's time",
+    "staff_requisitions.py": "a requested line's optional start/end dates say when a vacant position is needed from/to; a requisition is a staffing request, not a person's claim on time, and overlapping engagement dates across requisitions are legitimate",
 }
 
 
