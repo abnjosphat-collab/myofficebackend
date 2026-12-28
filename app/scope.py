@@ -73,6 +73,9 @@ TABLES: dict[str, dict[str, Any]] = {
     "visitor_passes": {"rule": "person", "column": "host_employee_db_id", "id_kind": "db",
                        "column2": "host_employee_id", "id_kind2": "register"},
     "holiday_coverage_confirmations": {"rule": "person", "column": "employee_id", "id_kind": "register"},
+    # Staff requisitions are department documents: the header department is the
+    # visibility axis (lines are only served inside the scoped detail payload).
+    "staff_requisitions": {"rule": "section", "column": "department", "dept_column": "department"},
     "training_certifications": {"rule": "person", "column": "employee_id", "id_kind": "register"},
     "competency_matrix": {"rule": "person", "column": "employee_id", "id_kind": "register"},
     "standby_schedules": {"rule": "person", "column": "employee_id", "id_kind": "register"},

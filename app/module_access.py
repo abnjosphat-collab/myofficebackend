@@ -75,6 +75,7 @@ ROUTER_MODULES: dict[str, Optional[str]] = {
     "completion_works": "/documents",
     "visitor_passes": "/visitor-passes",
     "holiday_coverage": "/standby",
+    "staff_requisitions": "/staff-requisitions",
     "failure_modes": "/reliability",
     "schedules": "/maintenance",
     "equipment": "/equipment",

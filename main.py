@@ -296,6 +296,7 @@ for _name, _prefix, _tags, _key in [
     ("completion_works", "/api/completion-works", ["Completion of Works"], None),
     ("visitor_passes", "/api/visitor-passes", ["Visitor Gate Passes"], None),
     ("holiday_coverage", "/api/holiday-coverage", ["Holiday Coverage"], None),
+    ("staff_requisitions", "/api/staff-requisitions", ["Staff Requisitions"], None),
     ("schedules", "/api/schedules", ["Schedules"], None),
     ("equipment", "/api/equipment", ["Equipment"], None),
     ("maintenance", "/api/maintenance", ["Maintenance"], None),
