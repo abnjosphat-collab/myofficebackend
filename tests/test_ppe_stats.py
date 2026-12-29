@@ -36,6 +36,7 @@ class _FakeTable:
         self._range = None
 
     def select(self, *a, **k): return self
+    def eq(self, *a, **k): return self
     def order(self, *a, **k): return self
     def range(self, start, end):
         self._range = (start, end)
@@ -48,17 +49,18 @@ class _FakeTable:
 
 
 class _FakeSupabase:
-    def __init__(self, records):
+    def __init__(self, records, employees=None):
         self._records = records
+        self._employees = employees or []
 
-    def table(self, _name):
-        return _FakeTable(self._records)
+    def table(self, name=None):
+        return _FakeTable(self._employees if name == "employees" else self._records)
 
 
 @pytest.fixture
 def patch_supabase(monkeypatch):
-    def _patch(records):
-        monkeypatch.setattr(ppe_mod, "supabase", _FakeSupabase(records))
+    def _patch(records, employees=None):
+        monkeypatch.setattr(ppe_mod, "supabase", _FakeSupabase(records, employees))
     return _patch
 
 
@@ -81,6 +83,31 @@ async def test_expired_record_is_counted(patch_supabase):
     stats = await get_ppe_stats()
     assert stats["expired"] == 1
     assert stats["expiring_soon"] == 0
+
+
+async def test_expiry_today_counts_as_expired(patch_supabase):
+    # Owner decision 29 Dec 2026: the Due items list rule wins — today counts as overdue,
+    # so the Home tile and the list classify expiry day the same way.
+    records = [{"id": 1, "employee_id": "E1", "status": "active", "condition": "good", "expiry_date": _iso(0)}]
+    patch_supabase(records)
+    stats = await get_ppe_stats()
+    assert stats["expired"] == 1
+    assert stats["expiring_soon"] == 0
+
+
+async def test_archived_employee_records_are_excluded_from_expiry_buckets(patch_supabase):
+    # Archived people are never listed as due, so the counts exclude them too — matched
+    # by register id and by employee number code.
+    records = [
+        {"id": 1, "employee_id": "E1", "employee_db_id": 7, "status": "active", "condition": "good", "expiry_date": _iso(-5)},
+        {"id": 2, "employee_id": "E9", "employee_db_id": None, "status": "active", "condition": "good", "expiry_date": _iso(10)},
+        {"id": 3, "employee_id": "E3", "employee_db_id": 8, "status": "active", "condition": "good", "expiry_date": _iso(10)},
+    ]
+    employees = [{"id": 7, "employee_id": "E1"}, {"id": 99, "employee_id": "E9"}]
+    patch_supabase(records, employees)
+    stats = await get_ppe_stats()
+    assert stats["expired"] == 0
+    assert stats["expiring_soon"] == 1
 
 
 async def test_expiring_within_30_days_is_counted(patch_supabase):
