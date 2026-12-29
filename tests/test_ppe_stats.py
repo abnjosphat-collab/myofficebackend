@@ -185,13 +185,14 @@ async def test_stats_pages_past_supabase_default_limit(patch_supabase):
 
 
 async def test_expiry_buckets_use_the_harare_date_near_midnight_utc(patch_supabase, frozen_clock):
-    # At 23:30 UTC Harare is already on 2030-05-06: an item expiring that day
-    # is expiring-soon, and one that expired the Harare-day before is expired.
+    # At 23:30 UTC Harare is already on 2030-05-06. Prior and same-day
+    # expiries are overdue, and the next Harare day's expiry is near due.
     records = [
         {"id": 1, "employee_id": "E1", "status": "active", "condition": "good", "expiry_date": "2030-05-06"},
         {"id": 2, "employee_id": "E2", "status": "active", "condition": "good", "expiry_date": "2030-05-05"},
+        {"id": 3, "employee_id": "E3", "status": "active", "condition": "good", "expiry_date": "2030-05-07"},
     ]
     patch_supabase(records)
     stats = await get_ppe_stats()
     assert stats["expiring_soon"] == 1
-    assert stats["expired"] == 1
+    assert stats["expired"] == 2
