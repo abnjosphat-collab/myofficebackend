@@ -188,7 +188,6 @@ async def test_reopening_a_rejected_leave_that_now_overlaps_is_refused(fake, mon
         return USER
 
     monkeypatch.setattr(leaves_mod, "require_role", lambda role: allow)
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", lambda *a, **k: allow(None))
     with pytest.raises(HTTPException) as exc:
         await update_leave(5, LeaveUpdate(status="pending"), authorization="Bearer t", current_user=USER)
     assert exc.value.status_code == 409 and f.updates() == []
@@ -203,7 +202,6 @@ async def test_approval_is_stamped_from_the_session_when_the_columns_exist(fake,
         return USER
 
     monkeypatch.setattr(leaves_mod, "require_role", lambda role: allow)
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", lambda *a, **k: allow(None))
     await update_leave(5, LeaveUpdate(status="approved"), authorization="Bearer t", current_user=USER)
     payload = f.updates()[0][1]
     assert payload["approved_by"] == "Edson Mavhondo" and payload["approved_at"] and payload["updated_at"] > "2026-10-19T08:00:00+00:00"
@@ -218,7 +216,6 @@ async def test_approval_still_works_before_the_columns_exist(fake, monkeypatch):
         return USER
 
     monkeypatch.setattr(leaves_mod, "require_role", lambda role: allow)
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", lambda *a, **k: allow(None))
     await update_leave(5, LeaveUpdate(status="approved"), authorization="Bearer t", current_user=USER)
     payload = f.updates()[0][1]
     assert payload == {"status": "approved"} or set(payload) <= {"status", "updated_at"}  # no approver columns written
@@ -232,7 +229,6 @@ async def test_bulk_approval_is_stamped_from_the_session(fake, monkeypatch):
     async def allow(authorization):
         return USER
 
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", lambda *a, **k: allow(None))
     await bulk_update_leave_status(BulkLeaveStatusUpdate(ids=[1, 2], status="approved"), authorization="Bearer t", current_user=USER)
     assert f.updates()[0][1]["approved_by"] == "Edson Mavhondo"
 

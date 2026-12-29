@@ -341,12 +341,6 @@ async def test_update_leave_approving_without_manager_role_is_rejected(patch_sup
     existing = {"id": 1, "start_date": "2024-06-10", "end_date": "2024-06-12"}
     state = patch_supabase({"leaves": {"select_return": [existing]}})
 
-    async def _fake_gate(status, trigger_statuses, min_role, authorization, context="Status change"):
-        if status in trigger_statuses:
-            raise HTTPException(status_code=403, detail="Permission denied.")
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _fake_gate)
-
     with pytest.raises(HTTPException) as exc_info:
         await update_leave(1, LeaveUpdate(status="approved"), authorization=None, current_user={"user_id": "u1"})
     assert exc_info.value.status_code == 403
@@ -401,9 +395,6 @@ def _leave_row(**overrides):
 
 
 async def test_bulk_update_leave_status_approve_happy_path(patch_supabase, monkeypatch):
-    async def _allow_gate(*a, **k):
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
     monkeypatch.setattr(leaves_mod, "resolve_designation", lambda *a, **k: "Winder Technician")
 
     state = patch_supabase({
@@ -432,9 +423,6 @@ async def test_bulk_update_leave_status_approve_happy_path(patch_supabase, monke
 
 
 async def test_bulk_approve_engineering_manager_is_skipped_at_level_2(patch_supabase, monkeypatch):
-    async def _allow_gate(*a, **k):
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
     monkeypatch.setattr(leaves_mod, "resolve_designation", lambda *a, **k: "Engineering Manager")
     lvl1 = {**_leave_row(id=1), "sig_level_1_by": "Foreman One"}
     state = patch_supabase({"leaves": {"select_return": [lvl1], "update_return": [lvl1]}})
@@ -448,9 +436,6 @@ async def test_bulk_approve_engineering_manager_is_skipped_at_level_2(patch_supa
 
 
 async def test_bulk_approve_foreman_signs_level_2_as_stand_in(patch_supabase, monkeypatch):
-    async def _allow_gate(*a, **k):
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
     monkeypatch.setattr(leaves_mod, "resolve_designation", lambda *a, **k: "Foreman")
     lvl1 = {**_leave_row(id=1), "sig_level_1_by": "Winder Tech"}
     state = patch_supabase({"leaves": {"select_return": [lvl1], "update_return": [lvl1]}})
@@ -466,9 +451,6 @@ async def test_bulk_approve_foreman_signs_level_2_as_stand_in(patch_supabase, mo
 
 
 async def test_bulk_approve_signs_a_rejected_leave_again(patch_supabase, monkeypatch):
-    async def _allow_gate(*a, **k):
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
     monkeypatch.setattr(leaves_mod, "resolve_designation", lambda *a, **k: "Winder Technician")
     monkeypatch.setattr(leaves_mod, "overlapping_leave", lambda *a, **k: None)
 
@@ -493,9 +475,6 @@ async def test_bulk_approve_signs_a_rejected_leave_again(patch_supabase, monkeyp
 
 
 async def test_bulk_approve_skips_a_rejected_leave_that_would_clash(patch_supabase, monkeypatch):
-    async def _allow_gate(*a, **k):
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
     monkeypatch.setattr(leaves_mod, "overlapping_leave", lambda *a, **k: {"id": 99})
 
     state = patch_supabase({
@@ -515,9 +494,7 @@ async def test_bulk_approve_skips_a_rejected_leave_that_would_clash(patch_supaba
 
 
 async def test_bulk_reject_stays_pending_only(patch_supabase, monkeypatch):
-    async def _allow_gate(*a, **k):
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _allow_gate)
+    monkeypatch.setattr(leaves_mod, "check_reject_eligible", lambda *a, **k: "Foreman")
 
     state = patch_supabase({
         "leaves": {
@@ -537,14 +514,12 @@ async def test_bulk_reject_stays_pending_only(patch_supabase, monkeypatch):
     assert ("status", "pending") in update_calls[0]["filters"]
 
 
-async def test_bulk_update_leave_status_without_manager_is_403(patch_supabase, monkeypatch):
+async def test_bulk_update_leave_status_without_designation_is_403(patch_supabase, monkeypatch):
     patch_supabase({"leaves": {"update_return": []}})
 
-    async def _fake_gate(status, trigger_statuses, min_role, authorization, context="Status change"):
-        if status in trigger_statuses:
-            raise HTTPException(status_code=403, detail="Permission denied.")
-        return None
-    monkeypatch.setattr(leaves_mod, "require_role_if_status_in", _fake_gate)
+    def _refuse(*a, **k):
+        raise HTTPException(status_code=403, detail="Permission denied.")
+    monkeypatch.setattr(leaves_mod, "check_reject_eligible", _refuse)
 
     with pytest.raises(HTTPException) as exc_info:
         await bulk_update_leave_status(

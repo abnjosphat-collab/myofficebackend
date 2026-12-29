@@ -877,7 +877,8 @@ async def test_bulk_approve_skips_a_rejected_overtime_that_would_clash(patch_sup
     assert [c for c in fake.state["calls"] if c["op"] == "update"] == []
 
 
-async def test_bulk_reject_stays_pending_only_overtime(patch_supabase, patch_auth):
+async def test_bulk_reject_stays_pending_only_overtime(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "check_reject_eligible", lambda *a, **k: "Foreman")
     fake = patch_supabase({
         "select_return": [
             {"id": 1, "status": "pending", "date": "2024-01-05", "start_time": "17:00", "end_time": "19:00"},
@@ -1104,7 +1105,8 @@ async def test_update_overtime_approval_is_stamped_from_the_session_not_the_brow
     assert payload["approved_by"] == "Edson Mavhondo" and payload["approved_at"] != "1999-01-01"
 
 
-async def test_update_overtime_rejection_is_stamped_from_the_session(patch_supabase, patch_auth):
+async def test_update_overtime_rejection_is_stamped_from_the_session(patch_supabase, patch_auth, monkeypatch):
+    monkeypatch.setattr(overtime_mod, "check_reject_eligible", lambda *a, **k: "Foreman")
     fake = patch_supabase({"select_return": [{"id": 7, "status": "pending"}], "update_return": [{"id": 7, "status": "rejected", "spares_used": None}]})
     patch_auth(role="manager")
     await update_overtime(7, OvertimeUpdate(status="rejected"), authorization="Bearer t", current_user={**CURRENT_USER, "name": "Elias Mwazha"})

@@ -37,8 +37,9 @@ def is_engineering_manager(designation: Any) -> bool:
 
 
 def is_foreman(designation: Any) -> bool:
+    # Chargehands carry the foreman's signing duties (owner, 29 Dec 2026).
     d = _norm(designation)
-    return "foreman" in d or "supervisor" in d
+    return "foreman" in d or "supervisor" in d or "chargehand" in d or "charge hand" in d
 
 
 def is_winder_technician(designation: Any) -> bool:
@@ -171,3 +172,35 @@ def check_level_eligible(designation: Optional[str], level: int) -> str:
 def require_level_eligible(db: Any, user: Dict[str, Any], level: int) -> str:
     """Resolve the signer's designation and check it for `level` in one call."""
     return check_level_eligible(resolve_designation(db, user), level)
+
+
+def check_reject_eligible(db: Any, user: Dict[str, Any]) -> str:
+    """Whether this caller may reject a leave/overtime request (owner, 29 Dec 2026):
+    designated signers only — foremen and chargehands among them — and never admin or
+    super-admin accounts, however senior. Rejecting is an operational decision by the
+    signing chain, not an admin override. Returns the designation when eligible."""
+    role = str((user or {}).get("role") or "")
+    if role in ("super_admin", "admin"):
+        raise HTTPException(
+            status_code=403,
+            detail="Rejecting leave and overtime is for designated foremen and chargehands. Admin accounts cannot reject requests.",
+        )
+    designation = resolve_designation(db, user)
+    if not designation:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Your account is not linked to a personnel record, so the system cannot confirm "
+                "who may reject this request. Ask an admin to link your account to your personnel "
+                "record (same email or full name)."
+            ),
+        )
+    if not any(can_sign(level, designation) for level in (1, 2, 3)):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Only designated signers — foremen, chargehands, section heads and management — "
+                f'may reject requests. Your personnel designation is "{designation}".'
+            ),
+        )
+    return designation

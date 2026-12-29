@@ -6,7 +6,7 @@ from datetime import date, datetime
 from app.shared_cache import REGISTER_TTL, shared_cached
 from app.clock import today_harare
 from app.supabase_client import supabase, rows, one_row
-from app.auth import get_current_user, get_current_user_optional, require_role, require_role_if_status_in
+from app.auth import get_current_user, get_current_user_optional, require_role
 from app.db_helpers import fetch_all_pages, get_or_404
 from app.leave_days import calculate_total_days
 from app.errors import server_error
@@ -14,7 +14,7 @@ from app.audit import decision_stamp, has_columns
 from app.concurrency import assert_unchanged, touch
 from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, filter_rows, person_ids_for, register_employee_id, row_visible, stamp_create, viewer_scope
 from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, overlapping_leave
-from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, level_fields, next_level, resolve_designation
+from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, check_reject_eligible, level_fields, next_level, resolve_designation
 import logging
 import traceback
 
@@ -281,11 +281,11 @@ async def bulk_update_leave_status(
     authorization: Optional[str] = Header(None),
     current_user: dict = Depends(get_current_user),
 ):
-    # Rejecting stays a manager act; approving signs the next signature level
-    # per row, governed by designation eligibility (app/signature_levels.py).
-    await require_role_if_status_in(
-        body.status, {'rejected'}, 'manager', authorization, context="Bulk leave approval",
-    )
+    # Rejecting is for designated signers only (foremen/chargehands among them,
+    # never admin accounts); approving signs the next signature level per row,
+    # governed by designation eligibility (app/signature_levels.py).
+    if str(body.status or "").lower() == "rejected":
+        check_reject_eligible(supabase, current_user)
     try:
         ids = list(dict.fromkeys(body.ids))
         requested = len(ids)
@@ -373,10 +373,12 @@ async def get_leave(leave_id: int, current_user: dict = Depends(get_current_user
 # ---------- PATCH update leave ----------
 @router.patch("/{leave_id}", response_model=LeaveResponse)
 async def update_leave(leave_id: int, updated: LeaveUpdate, authorization: Optional[str] = Header(None), current_user: dict = Depends(get_current_user)):
-    # Any edit requires a signed-in user (current_user). Rejecting requires
-    # manager+; approving signs the next signature level and is governed by
-    # designation eligibility (app/signature_levels.py), checked below.
-    await require_role_if_status_in(updated.status, {'rejected'}, 'manager', authorization, context="Leave approval")
+    # Any edit requires a signed-in user (current_user). Rejecting is for
+    # designated signers only (never admin accounts); approving signs the next
+    # signature level and is governed by designation eligibility, checked below.
+    is_reject = str(updated.status or "").lower() == "rejected"
+    if is_reject:
+        check_reject_eligible(supabase, current_user)
     levels_on = _levels_enabled()
     # Once a request has been decided, changing it in any way (editing it, or reopening it to pending) is a manager's call;
     # a pending request can still be amended by whoever is signed in. A pure signing act (status + signature only)
@@ -392,7 +394,7 @@ async def update_leave(leave_id: int, updated: LeaveUpdate, authorization: Optio
             and str(updated.status or "").lower() == "approved"
             and set(updated.model_dump(exclude_unset)) <= {"status", "approval_signature", "expected_updated_at"}
         )
-        if not pure_sign:
+        if not pure_sign and not is_reject:
             await require_role('manager')(authorization)
     try:
         existing = get_or_404(supabase, "leaves", leave_id, detail=f"Leave with ID {leave_id} not found")
