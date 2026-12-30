@@ -70,11 +70,12 @@ def _sage_norm(value: str) -> str:
     return (value or "").strip().upper()
 
 def _sage_person(db_id: int) -> dict:
-    resp = supabase.table("employees").select("id, employee_id, first_name, last_name, name, section, department").eq("id", db_id).execute()
+    # employees has no `name` column (first/last only): selecting it fails the whole save.
+    resp = supabase.table("employees").select("id, employee_id, first_name, last_name, section, department").eq("id", db_id).execute()
     person = one_row(resp)
     if person is None:
         raise HTTPException(status_code=422, detail="That requester is not on the Personnel register.")
-    name = (person.get("name") or "").strip() or " ".join(p for p in [person.get("first_name"), person.get("last_name")] if p).strip()
+    name = " ".join(p for p in [person.get("first_name"), person.get("last_name")] if p).strip()
     return {
         "requester_employee_db_id": person["id"],
         "requester_employee_id": person.get("employee_id") or "",
