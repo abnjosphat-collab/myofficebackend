@@ -841,6 +841,24 @@ async def get_ppe_stats(current_user: dict = Depends(get_current_user)):
 
             records_all = [r for r in records_all if (r.get("department") or "") not in SEPARATE_DEPARTMENTS]
 
+        # Due counts follow the Due items list definitions (owner decision, 29 Dec 2026):
+        # archived people (left the company) are excluded from the expiry buckets below,
+        # matching the frontend, which never lists them as due. Only their ids/codes are
+        # fetched (archived=true), and matching happens against records already in scope.
+        archived_rows = await run_in_threadpool(
+            lambda: fetch_all_pages(
+                lambda start, end: supabase.table("employees")
+                    .select("id, employee_id")
+                    .eq("archived", True)
+                    .order("id")
+                    .range(start, end)
+                    .execute(),
+                extract_rows=rows,
+            )
+        )
+        archived_db_ids = {r["id"] for r in archived_rows if r.get("id") is not None}
+        archived_codes = {str(r["employee_id"]).strip().upper() for r in archived_rows if r.get("employee_id")}
+
         total_records = len(records_all)
 
         status_counts = count_by(records_all, 'status')
@@ -867,7 +885,9 @@ async def get_ppe_stats(current_user: dict = Depends(get_current_user)):
 
             status = record.get('status', 'active')
 
-
+            record_code = str(record.get("employee_id") or "").strip().upper()
+            if (record.get("employee_db_id") is not None and record.get("employee_db_id") in archived_db_ids) or (record_code and record_code in archived_codes):
+                continue
 
             if expiry_date_str and status == 'active':
 
@@ -879,7 +899,9 @@ async def get_ppe_stats(current_user: dict = Depends(get_current_user)):
 
 
 
-                    if days_until_expiry < 0:
+                    # Expiry today already counts as expired, matching the Due items
+                    # list (owner decision, 29 Dec 2026); soon is then 1..30 days out.
+                    if days_until_expiry <= 0:
 
                         expired += 1
 
