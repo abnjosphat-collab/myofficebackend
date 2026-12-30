@@ -583,6 +583,17 @@ async def test_create_leave_carries_the_overtime_link_when_sent(patch_supabase):
     assert inserts[0]["payload"]["overtime_id"] == 7
 
 
+async def test_create_leave_without_mine_number_records_against_register_link(patch_supabase):
+    state = patch_supabase({
+        "leaves": {"insert_return": [{"id": 10, "status": "pending"}]},
+        "employees": {"select_return": [{"id": 42}]},
+    })
+    await create_leave(_leave_create_payload(employee_id="", employee_db_id=42), current_user={"user_id": "u1"})
+    inserts = [c for c in state["calls"] if c["op"] == "insert"]
+    assert inserts[0]["payload"]["employee_id"] == ""
+    assert inserts[0]["payload"]["employee_db_id"] == 42
+
+
 async def test_create_leave_omits_the_link_when_not_sent(patch_supabase):
     state = patch_supabase({
         "leaves": {"insert_return": [{"id": 9, "status": "pending"}]},
@@ -597,3 +608,52 @@ async def test_get_leaves_filters_by_overtime_id(patch_supabase):
     state = patch_supabase({"leaves": {"select_return": [{"id": 9}]}})
     await get_leaves(status=None, leave_type=None, overtime_id=7)
     assert ("overtime_id", 7) in state["calls"][0]["filters"]
+
+
+# ─── employee_on_register: blank mine number + stable register link (owner, 30 Dec 2026) ───
+
+class _RegisterQuery:
+    def __init__(self, rows):
+        self._rows = rows
+        self._filters = {}
+        self._limit = None
+
+    def select(self, *a, **k):
+        return self
+
+    def eq(self, column, value):
+        self._filters[column] = value
+        return self
+
+    def limit(self, n):
+        self._limit = n
+        return self
+
+    def execute(self):
+        rows = [r for r in self._rows if all(r.get(k) == v for k, v in self._filters.items())]
+        return type("R", (), {"data": rows[: self._limit]})()
+
+
+class _RegisterDb:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def table(self, _name):
+        return _RegisterQuery(self._rows)
+
+
+def test_employee_on_register_by_proper_number():
+    from app.scope import employee_on_register
+    db = _RegisterDb([{"id": 42, "employee_id": "E42"}])
+    assert employee_on_register(db, "E42", None) is True
+    assert employee_on_register(db, "NOPE", None) is False
+    assert employee_on_register(db, "", None) is False
+
+
+def test_employee_on_register_by_link_when_number_not_issued_yet():
+    from app.scope import employee_on_register
+    assert employee_on_register(_RegisterDb([{"id": 42, "employee_id": ""}]), "", 42) is True
+    assert employee_on_register(_RegisterDb([{"id": 42, "employee_id": "..."}]), "...", 42) is True
+    assert employee_on_register(_RegisterDb([{"id": 42, "employee_id": ""}]), "", 99) is False
+    # A register id never validates a different proper number than the row carries.
+    assert employee_on_register(_RegisterDb([{"id": 42, "employee_id": "E42"}]), "OTHER", 42) is False

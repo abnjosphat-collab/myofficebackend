@@ -324,6 +324,23 @@ def employee_number_on_register(db: Any, employee_id: Optional[str]) -> bool:
     return bool(response.data)
 
 
+def employee_on_register(db: Any, employee_id: Optional[str] = None, employee_db_id: Optional[Any] = None) -> bool:
+    """True when the person is on the register under their proper mine number (above), or —
+    for someone whose mine number has not been issued yet — under their stable register
+    row id with a blank/dots-only number. The row id is accepted ONLY as the separate
+    employee_db_id link, never stored as the employee number itself (owner, 30 Dec 2026)."""
+    if employee_number_on_register(db, employee_id):
+        return True
+    if employee_db_id is None:
+        return False
+    response = db.table("employees").select("id, employee_id").eq("id", employee_db_id).limit(1).execute()
+    found = response.data or []
+    if not found:
+        return False
+    code = str(found[0].get("employee_id") or "").strip()
+    return not code or set(code) == {"."} or code == str(employee_id or "").strip()
+
+
 def person_ids_for(db: Any, user: Optional[dict]) -> Optional[dict]:
     """scope_person_ids_for() for a scoped viewer, else None (every helper
     short-circuits on None). Routers call this once per request."""
