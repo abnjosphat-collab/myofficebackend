@@ -39,11 +39,12 @@ def _valid_date(value: str) -> str:
 
 
 def _person(employee_id: str) -> dict:
-    resp = supabase.table("employees").select("employee_id, first_name, last_name, name").eq("employee_id", employee_id).execute()
+    # employees has no `name` column (first/last only): selecting it fails the whole save.
+    resp = supabase.table("employees").select("employee_id, first_name, last_name").eq("employee_id", employee_id).execute()
     person = one_row(resp)
     if person is None:
         raise HTTPException(status_code=422, detail="That employee is not on the Personnel register.")
-    name = (person.get("name") or "").strip() or " ".join(p for p in [person.get("first_name"), person.get("last_name")] if p).strip()
+    name = " ".join(p for p in [person.get("first_name"), person.get("last_name")] if p).strip()
     return {"employee_id": person["employee_id"], "employee_name": name}
 
 
