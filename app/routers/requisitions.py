@@ -31,7 +31,9 @@ class RequisitionCreate(BaseModel):
     status: str
     requisition_number: str
     notes: Optional[str] = None
-    items: List[RequisitionItemCreate]
+    # Line items are no longer recorded (owner, 30 Dec 2026): optional, defaults empty.
+    # Existing records keep whatever items they already have.
+    items: List[RequisitionItemCreate] = []
 
 class RequisitionUpdate(BaseModel):
     date: Optional[date] = None
