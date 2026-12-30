@@ -2,11 +2,12 @@
 which level from their personnel designation, strict order, and how the
 signer's designation is resolved from their account."""
 import pytest
+from fastapi import HTTPException
 
-from app.signature_levels import can_sign, next_level, resolve_designation
+from app.signature_levels import can_sign, check_reject_eligible, next_level, resolve_designation
 
 
-@pytest.mark.parametrize("designation", ["Winder Technician Electrical", "Winder Technician Mechanical", "Foreman", "Supervisor"])
+@pytest.mark.parametrize("designation", ["Winder Technician Electrical", "Winder Technician Mechanical", "Foreman", "Supervisor", "Chargehand", "Charge Hand"])
 def test_level_1_foreman_line(designation):
     assert can_sign(1, designation)
 
@@ -16,7 +17,7 @@ def test_level_1_refuses_everyone_else(designation):
     assert not can_sign(1, designation)
 
 
-@pytest.mark.parametrize("designation", ["Planning Superintendent", "Mine Manager", "Graduate Trainee", "Foreman", "Supervisor"])
+@pytest.mark.parametrize("designation", ["Planning Superintendent", "Mine Manager", "Graduate Trainee", "Foreman", "Supervisor", "Chargehand"])
 def test_level_2_management_trainee_and_foreman_stand_in(designation):
     assert can_sign(2, designation)
 
@@ -117,3 +118,33 @@ async def test_my_signature_levels(monkeypatch, designation, levels):
     monkeypatch.setattr(sig, "resolve_designation", lambda *a, **k: designation)
     result = await sig.my_signature_levels(user={"user_id": "u1", "email": "u@x.com"})
     assert result == {"designation": designation, "levels": levels}
+
+
+# ─── Reject eligibility (owner, 29 Dec 2026): designated signers only, never admins ──
+
+def _reject_db(designation):
+    return _DB([{"email": "signer@mine.co.zw", "designation": designation}])
+
+
+def test_reject_allowed_for_designated_signer_at_ordinary_role():
+    db = _reject_db("Chargehand")
+    assert check_reject_eligible(db, {"email": "signer@mine.co.zw", "name": "C Hand", "role": "user"}) == "Chargehand"
+    db = _reject_db("Foreman")
+    assert check_reject_eligible(db, {"email": "signer@mine.co.zw", "name": "F Man", "role": "manager"}) == "Foreman"
+
+
+@pytest.mark.parametrize("role", ["super_admin", "admin"])
+def test_reject_refused_for_admin_accounts_even_when_designated(role):
+    db = _reject_db("Foreman")
+    with pytest.raises(HTTPException) as exc:
+        check_reject_eligible(db, {"email": "signer@mine.co.zw", "name": "Boss", "role": role})
+    assert exc.value.status_code == 403
+
+
+def test_reject_refused_without_a_signing_designation():
+    db = _reject_db("Fitter")
+    with pytest.raises(HTTPException) as exc:
+        check_reject_eligible(db, {"email": "signer@mine.co.zw", "name": "Fit Ter", "role": "manager"})
+    assert exc.value.status_code == 403
+    with pytest.raises(HTTPException):
+        check_reject_eligible(_DB([]), {"email": "nobody@mine.co.zw", "name": "No Body", "role": "manager"})

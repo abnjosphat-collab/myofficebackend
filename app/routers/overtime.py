@@ -5,12 +5,12 @@ from pydantic import BaseModel, Field, validator
 from typing import Annotated, Optional, List, Dict, Any, cast
 from app.shared_cache import REGISTER_TTL, shared_cached
 from app.supabase_client import supabase, rows
-from app.auth import get_current_user, require_role, require_role_if_status_in
+from app.auth import get_current_user, require_role
 from app.clock import now_harare
 from app.overtime_conflicts import INACTIVE_STATUSES, conflict_message, find_conflict, future_time_message, neighbour_dates, time_window
 from app.audit import decision_stamp, has_columns
 from app.leave_conflicts import conflict_message as leave_conflict_message, overlapping_leave
-from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, level_fields, next_level, resolve_designation
+from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, check_reject_eligible, level_fields, next_level, resolve_designation
 from app.concurrency import assert_unchanged, touch
 from app.db_helpers import get_or_404
 from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, person_ids_for, row_visible, stamp_create, viewer_scope
@@ -755,9 +755,10 @@ async def bulk_update_overtime_status(
     current_user: dict = Depends(get_current_user),
 ):
     levels_on = body.status == "approved" and _levels_enabled()
-    await require_role_if_status_in(
-        body.status, {'rejected'} if levels_on else {'approved', 'rejected'}, 'manager', authorization, context="Bulk approval action",
-    )
+    if str(body.status or "").lower() == "rejected":
+        check_reject_eligible(supabase, current_user)
+    elif body.status == "approved" and not levels_on:
+        await require_role('manager')(authorization)
     return await run_in_threadpool(_bulk_update_overtime_status, body, current_user, levels_on)
 
 
@@ -921,13 +922,14 @@ async def bulk_edit_overtime(
 # PATCH update overtime
 @router.patch("/{overtime_id}")
 async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorization: Optional[str] = Header(None), current_user: dict = Depends(get_current_user)):
-    # Any edit requires a signed-in user (current_user). Rejecting requires
-    # manager+; approving signs the next signature level and is governed by
-    # designation eligibility (app/signature_levels.py), checked below.
+    # Any edit requires a signed-in user (current_user). Rejecting is for
+    # designated signers only (never admin accounts); approving signs the next
+    # signature level and is governed by designation eligibility, checked below.
     levels_on = _levels_enabled()
-    await require_role_if_status_in(
-        updated.status, {'rejected'} if levels_on else {'approved', 'rejected'}, 'manager', authorization, context="Approval action",
-    )
+    if str(updated.status or "").lower() == "rejected":
+        check_reject_eligible(supabase, current_user)
+    elif str(updated.status or "").lower() == "approved" and not levels_on:
+        await require_role('manager')(authorization)
     try:
         logger.info(f"Updating overtime {overtime_id}")
         
@@ -974,7 +976,7 @@ async def update_overtime(overtime_id: int, updated: OvertimeUpdate, authorizati
             status_val = data_to_update.get('status')
             if status_val is not None and status_val not in ('approved', 'rejected'):
                 await require_role('manager')(authorization)
-            elif 'approval_signature' in data_to_update:
+            elif 'approval_signature' in data_to_update and str(status_val or '').lower() != 'rejected':
                 await require_role('manager')(authorization)
         data_to_update.update(decision_stamp(data_to_update.get('status'), current_user))
         if 'spares_used' in data_to_update:
