@@ -12,7 +12,7 @@ from app.leave_days import calculate_total_days
 from app.errors import server_error
 from app.audit import decision_stamp, has_columns
 from app.concurrency import assert_unchanged, touch
-from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, filter_rows, person_ids_for, register_employee_id, row_visible, stamp_create, viewer_scope
+from app.scope import apply_list_scope, assert_row_visible, employee_number_on_register, employee_on_register, filter_rows, person_ids_for, register_employee_id, row_visible, stamp_create, viewer_scope
 from app.leave_conflicts import INACTIVE_STATUSES as LEAVE_INACTIVE, conflict_message as leave_conflict_message, overlapping_leave
 from app.signature_levels import SIG_COLUMNS, can_sign, check_level_eligible, check_reject_eligible, level_fields, next_level, resolve_designation
 import logging
@@ -25,6 +25,9 @@ router = APIRouter()
 # ---------- Models ----------
 class LeaveCreate(BaseModel):
     employee_id: str = Field(...)
+    # Stable register link for a person whose mine number has not been issued yet
+    # (employee_id blank/dots): accepted as identity beside the blank number, never stored as the number.
+    employee_db_id: Optional[int] = None
     employee_name: str = Field(...)
     position: str = Field(...)
     contact_number: str = Field(...)
@@ -136,10 +139,13 @@ def get_supabase_data(response):
 _DECISION_COLUMNS = ("approved_by", "approved_at", "rejected_by", "rejected_at")
 
 
-def _employee_link_fields(employee_id: Any) -> Dict[str, Any]:
-    """Stable register id to stamp beside the mine number, once the column exists (pre-migration rows omit it)."""
+def _employee_link_fields(employee_id: Any, employee_db_id: Any = None) -> Dict[str, Any]:
+    """Stable register id to stamp beside the mine number, once the column exists (pre-migration rows omit it).
+    A supplied register id is honoured when that row validates (see employee_on_register)."""
     if not has_columns(supabase, "leaves", ("employee_db_id",)):
         return {}
+    if employee_db_id is not None and employee_on_register(supabase, employee_id, employee_db_id):
+        return {"employee_db_id": employee_db_id}
     db_id = register_employee_id(supabase, employee_id)
     return {"employee_db_id": db_id} if db_id is not None else {}
 
@@ -160,14 +166,15 @@ def _levels_enabled() -> bool:
 @router.post("/", response_model=LeaveResponse)
 async def create_leave(leave: LeaveCreate, current_user: dict = Depends(get_current_user)):
     if viewer_scope(current_user) is not None:
-        stamp_create(current_user, "leaves", {"employee_id": leave.employee_id},
+        stamp_create(current_user, "leaves", {"employee_id": leave.employee_id, "employee_db_id": leave.employee_db_id},
                      supabase, person_ids_for(supabase, current_user))
     try:
-        # No leave for anyone outside the register: the number must be a proper employee number on it.
-        if not employee_number_on_register(supabase, leave.employee_id):
-            raise HTTPException(status_code=422, detail="This employee number is not on the employee register. Add the person in Employees first, with their employee number.")
+        # No leave for anyone outside the register: a proper mine number on it, or — when no
+        # number has been issued yet — the stable register row link beside a blank number.
+        if not employee_on_register(supabase, leave.employee_id, leave.employee_db_id):
+            raise HTTPException(status_code=422, detail="This person is not on the employee register. Add the person in Employees first.")
         # The form only warns; this is the check that holds for a second laptop or a stale page.
-        clash = overlapping_leave(supabase, leave.employee_id, leave.start_date, leave.end_date)
+        clash = overlapping_leave(supabase, leave.employee_id, leave.start_date, leave.end_date, employee_db_id=leave.employee_db_id)
         if clash:
             raise HTTPException(status_code=409, detail=leave_conflict_message(clash))
 
@@ -175,8 +182,9 @@ async def create_leave(leave: LeaveCreate, current_user: dict = Depends(get_curr
             leave.start_date, leave.end_date, leave.exclude_weekends_holidays,
         )
 
+        _code = str(leave.employee_id or "").strip()
         data_to_insert = {
-            "employee_id": leave.employee_id,
+            "employee_id": "" if not _code or set(_code) == {"." } else _code,
             "employee_name": leave.employee_name,
             "position": leave.position,
             "contact_number": leave.contact_number,
@@ -195,7 +203,7 @@ async def create_leave(leave: LeaveCreate, current_user: dict = Depends(get_curr
 
         if leave.overtime_id is not None:
             data_to_insert["overtime_id"] = leave.overtime_id
-        data_to_insert.update(_employee_link_fields(leave.employee_id))
+        data_to_insert.update(_employee_link_fields(data_to_insert["employee_id"], leave.employee_db_id))
         result = supabase.table("leaves").insert(data_to_insert).execute()
         created = one_row(result)
         if not created:
@@ -291,7 +299,7 @@ async def bulk_update_leave_status(
         requested = len(ids)
         person_ids = person_ids_for(supabase, current_user) if viewer_scope(current_user) is not None else None
         levels_on = body.status == "approved" and _levels_enabled()
-        cols = "id,employee_id,status,start_date,end_date"
+        cols = "id,employee_id,employee_db_id,status,start_date,end_date"
         if levels_on:
             cols += ",sig_level_1_by,sig_level_2_by,sig_level_3_by"
         targets = rows(
@@ -317,7 +325,7 @@ async def bulk_update_leave_status(
                 if lvl is None or designation is None or not can_sign(lvl, designation):
                     continue
                 if st == "rejected":
-                    clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"])
+                    clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"], employee_db_id=t.get("employee_db_id"))
                     if clash:
                         continue
                 groups.setdefault(lvl, []).append(t["id"])
@@ -339,7 +347,7 @@ async def bulk_update_leave_status(
                 if st == "pending":
                     eligible.append(t["id"])
                 elif st == "rejected" and body.status == "approved":
-                    clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"])
+                    clash = overlapping_leave(supabase, t.get("employee_id"), t.get("start_date"), t.get("end_date"), ignore_id=t["id"], employee_db_id=t.get("employee_db_id"))
                     if not clash:
                         eligible.append(t["id"])
             data_to_update: Dict[str, Any] = {"status": body.status, **_decision_fields(body.status, current_user)}
@@ -440,7 +448,7 @@ async def update_leave(leave_id: int, updated: LeaveUpdate, authorization: Optio
             # Moving the dates, or reopening a rejected request, must not land on another live request of this person.
             becomes_status = str(data_to_update.get('status', existing.get('status')) or 'pending').lower()
             if becomes_status not in LEAVE_INACTIVE:
-                clash = overlapping_leave(supabase, existing.get('employee_id'), start, end, ignore_id=leave_id)
+                clash = overlapping_leave(supabase, existing.get('employee_id'), start, end, ignore_id=leave_id, employee_db_id=existing.get('employee_db_id'))
                 if clash:
                     raise HTTPException(status_code=409, detail=leave_conflict_message(clash))
 
@@ -451,16 +459,20 @@ async def update_leave(leave_id: int, updated: LeaveUpdate, authorization: Optio
 
         reopened = str(existing.get('status') or 'pending').lower() in LEAVE_INACTIVE and str(data_to_update.get('status') or '').lower() not in LEAVE_INACTIVE | {''}
         if reopened and not ('start_date' in data_to_update or 'end_date' in data_to_update):
-            clash = overlapping_leave(supabase, existing.get('employee_id'), existing.get('start_date'), existing.get('end_date'), ignore_id=leave_id)
+            clash = overlapping_leave(supabase, existing.get('employee_id'), existing.get('start_date'), existing.get('end_date'), ignore_id=leave_id, employee_db_id=existing.get('employee_db_id'))
             if clash:
                 raise HTTPException(status_code=409, detail=leave_conflict_message(clash))
 
         if not data_to_update:
             return existing
 
-        if 'employee_id' in data_to_update and has_columns(supabase, "leaves", ("employee_db_id",)):
-            # Re-link (or clear a stale link) when the mine number itself changes.
-            data_to_update['employee_db_id'] = register_employee_id(supabase, data_to_update['employee_id'])
+        if 'employee_id' in data_to_update:
+            _upd_code = str(data_to_update['employee_id'] or "").strip()
+            data_to_update['employee_id'] = "" if not _upd_code or set(_upd_code) == {"."} else _upd_code
+            if data_to_update['employee_id'] and has_columns(supabase, "leaves", ("employee_db_id",)):
+                # Re-link (or clear a stale link) when the mine number itself changes;
+                # a blank number keeps the existing register link untouched.
+                data_to_update['employee_db_id'] = register_employee_id(supabase, data_to_update['employee_id'])
         data_to_update.update(_decision_fields(data_to_update.get('status'), current_user))
         touch(existing, data_to_update)
         result = supabase.table("leaves").update(data_to_update).eq("id", leave_id).execute()

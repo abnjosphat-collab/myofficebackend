@@ -44,17 +44,25 @@ def find_conflict(candidates: Iterable[dict], start: object, end: object, ignore
     return None
 
 
-def overlapping_leave(client: Any, employee_id: Optional[str], start: object, end: object, ignore_id: object = None) -> Optional[dict]:
+def overlapping_leave(client: Any, employee_id: Optional[str], start: object, end: object, ignore_id: object = None, employee_db_id: object = None) -> Optional[dict]:
     """Look up the person's leave that could overlap start..end and return the one in the way, if any.
 
     `client` is the router's Supabase client, passed in so the router stays the one place that owns it.
+    A person with no mine number yet is matched by the stable employee_db_id link instead,
+    so two different blank-number employees never clash with each other.
     """
-    if not employee_id or _day(start) is None or _day(end) is None:
+    if _day(start) is None or _day(end) is None:
+        return None
+    if employee_id:
+        link_column, link_value = "employee_id", employee_id
+    elif employee_db_id is not None:
+        link_column, link_value = "employee_db_id", employee_db_id
+    else:
         return None
     response = (
         client.table("leaves")
         .select("id,employee_name,start_date,end_date,leave_type,status")
-        .eq("employee_id", employee_id)
+        .eq(link_column, link_value)
         .lte("start_date", str(_day(end)))
         .gte("end_date", str(_day(start)))
         .execute()
