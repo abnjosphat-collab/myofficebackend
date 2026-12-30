@@ -55,6 +55,11 @@ class OrderLine(BaseModel):
     slipped_at: Optional[str] = None
     issued_slip_id: Optional[str] = None
     issued_slipped_at: Optional[str] = None
+    # Slip archiving (30 Dec 2026): archived_at when the line's finished collection slip was archived off the
+    # Ordered list, issued_archived_at likewise for its issued slip. Archived slips hide behind a toggle and
+    # stay printable; unarchiving clears the stamp. Absent on lines never archived.
+    archived_at: Optional[str] = None
+    issued_archived_at: Optional[str] = None
     # Follow-up chase (23 Dec 2026): the clerk flagged this line to check the person actually got the item.
     # Cleared on the server whenever the line is stamped issued; unticking patches it back to false.
     follow_up: bool = False
@@ -86,6 +91,8 @@ class PatchLine(BaseModel):
     slipped_at: str | None = None
     issued_slip_id: str | None = None
     issued_slipped_at: str | None = None
+    archived_at: str | None = None
+    issued_archived_at: str | None = None
     follow_up: bool | None = None
 
 
@@ -141,6 +148,8 @@ class StampLines(BaseModel):
     slipped_at: Optional[str] = None
     issued_slip_id: Optional[str] = None
     issued_slipped_at: Optional[str] = None
+    archived_at: Optional[str] = None
+    issued_archived_at: Optional[str] = None
 
 
 @router.post("/stamp")
