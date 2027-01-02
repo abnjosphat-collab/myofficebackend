@@ -1,6 +1,8 @@
 # app/routers/compressors.py
 # Complete Compressor Tracking System Backend API with Supabase Integration
 
+import calendar
+import math
 import os
 import json
 import uuid
@@ -104,9 +106,31 @@ class DailyUpdateRequest(BaseModel):
     date: str
     current_total_running: float
     current_total_loaded: float
-    pressure: float = 0.0
-    temperature: float = 0.0
+    # Optional measurements: omitted (None) preserves what is already stored on an
+    # existing reading instead of overwriting it with a 0.0 default.
+    pressure: Optional[float] = None
+    temperature: Optional[float] = None
     notes: Optional[str] = None
+
+
+class DayReadingWrite(BaseModel):
+    """One compressor's cumulative meters for the batch day save.
+
+    `expected_updated_at` is the saved row's stamp the operator saw; a mismatch
+    means someone else changed that reading meanwhile.
+    """
+
+    compressor_id: str
+    running: float
+    loaded: float
+    expected_updated_at: Optional[str] = None
+
+
+class DayBatchRequest(BaseModel):
+    """One date's readings for the fleet, saved together with per-row outcomes."""
+
+    date: str
+    readings: List[DayReadingWrite]
 
 class ServiceRecordCreate(BaseModel):
     compressor_id: str
@@ -177,21 +201,27 @@ def validate_date_format(date_str: str) -> bool:
     except ValueError:
         return False
 
-def ensure_valid_daily_hours(daily_running: float, daily_loaded: float, 
-                           current_total_loaded: float, previous_total_loaded: float):
-    """Ensure daily loaded hours don't exceed daily running hours, adjusting totals if needed"""
-    # Ensure loaded doesn't exceed running
-    if daily_loaded > daily_running:
-        daily_loaded = daily_running
-    
-    # Ensure values are non-negative
-    daily_running = max(daily_running, 0)
-    daily_loaded = max(daily_loaded, 0)
-    
-    # Recalculate total loaded to maintain consistency
-    current_total_loaded = previous_total_loaded + daily_loaded
-    
-    return daily_running, daily_loaded, current_total_loaded
+def daily_hours_problem(previous_running: float, previous_loaded: float,
+                        current_running: float, current_loaded: float) -> Optional[str]:
+    """Why a cumulative reading cannot be saved against the previous totals, or None.
+
+    Nothing is adjusted: an incompatible reading must be corrected by the operator,
+    never silently clamped, because the clamped total would rewrite what the
+    meter actually said.
+    """
+    if not (math.isfinite(current_running) and math.isfinite(current_loaded)):
+        return "Running and loaded readings must be numbers."
+    if current_running < 0 or current_loaded < 0:
+        return "Readings cannot be negative."
+    if current_loaded > current_running:
+        return "Loaded meter cannot exceed the running meter."
+    if current_running < previous_running:
+        return f"Running meter ({current_running}) cannot be less than the previous total ({previous_running})."
+    if current_loaded < previous_loaded:
+        return f"Loaded meter ({current_loaded}) cannot be less than the previous total ({previous_loaded})."
+    if current_loaded - previous_loaded > current_running - previous_running:
+        return "Hours loaded since the previous reading exceed the hours run since then."
+    return None
 
 async def recalculate_subsequent_readings(compressor_id: str, from_date: str, supabase_client):
     """Recalculate all readings after the specified date"""
@@ -251,13 +281,10 @@ async def recalculate_subsequent_readings(compressor_id: str, from_date: str, su
             daily_running = reading["total_running_hours"] - previous_total_running
             daily_loaded = reading["total_loaded_hours"] - previous_total_loaded
             
-            # Ensure valid values
-            daily_running = max(daily_running, 0)
-            daily_loaded = max(daily_loaded, 0)
-            
-            # Ensure loaded doesn't exceed running
-            if daily_loaded > daily_running:
-                daily_loaded = daily_running
+            # Never clamp a later reading into different numbers: when the corrected
+            # anchor no longer fits it, leave its stored daily hours untouched.
+            if daily_running < 0 or daily_loaded < 0 or daily_loaded > daily_running:
+                continue
             
             # Calculate efficiency
             efficiency = calculate_efficiency(daily_running, daily_loaded)
@@ -526,6 +553,8 @@ async def create_daily_entry_cumulative(
             raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
         
         date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+        if date_obj > today_harare():
+            raise HTTPException(status_code=400, detail="Reading date cannot be in the future.")
         
         # Get compressor info
         compressor_result = supabase_client.table(COMPRESSORS_TABLE)\
@@ -603,11 +632,15 @@ async def create_daily_entry_cumulative(
                     detail=f"Initial loaded hours ({request.current_total_loaded}) cannot be less than initial total ({previous_total_loaded})"
                 )
         
-        # Ensure valid daily hours (non-negative and loaded <= running)
-        daily_running, daily_loaded, request.current_total_loaded = ensure_valid_daily_hours(
-            daily_running, daily_loaded, 
-            request.current_total_loaded, previous_total_loaded
+        # Reject an incompatible reading outright — never clamp it into a different meter value.
+        problem = daily_hours_problem(
+            previous_total_running, previous_total_loaded,
+            request.current_total_running, request.current_total_loaded,
         )
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+        daily_running = round(request.current_total_running - previous_total_running, 2)
+        daily_loaded = round(request.current_total_loaded - previous_total_loaded, 2)
         
         # Calculate efficiency
         efficiency = calculate_efficiency(daily_running, daily_loaded)
@@ -622,9 +655,10 @@ async def create_daily_entry_cumulative(
             "daily_running_hours": daily_running,
             "daily_loaded_hours": daily_loaded,
             "efficiency": efficiency,
-            "pressure": request.pressure,
-            "temperature": request.temperature,
-            "notes": request.notes,
+            # Omitted optional measurements keep the stored values on an existing reading.
+            "pressure": request.pressure if request.pressure is not None else (existing_reading.get("pressure") if existing_reading else 0.0),
+            "temperature": request.temperature if request.temperature is not None else (existing_reading.get("temperature") if existing_reading else 0.0),
+            "notes": request.notes if request.notes is not None else (existing_reading.get("notes") if existing_reading else None),
             "updated_at": datetime.utcnow().isoformat()
         }
         
@@ -649,24 +683,9 @@ async def create_daily_entry_cumulative(
             error_str = str(db_error)
             if "violates check constraint" in error_str:
                 if "chk_daily_loaded_positive" in error_str:
-                    # Fix the constraint issue by adjusting loaded hours
-                    if daily_loaded < 0:
-                        daily_loaded = 0
-                        request.current_total_loaded = previous_total_loaded
-                    
-                    # Recalculate with adjusted values
-                    daily_running, daily_loaded, request.current_total_loaded = ensure_valid_daily_hours(
-                        daily_running, daily_loaded, 
-                        request.current_total_loaded, previous_total_loaded
-                    )
-                    efficiency = calculate_efficiency(daily_running, daily_loaded)
-                    
-                    reading_data.update({
-                        "daily_loaded_hours": daily_loaded,
-                        "total_loaded_hours": request.current_total_loaded,
-                        "efficiency": efficiency,
-                        "updated_at": datetime.utcnow().isoformat()
-                    })
+                    # A zero-change day can trip this stricter DB check; the meter values
+                    # themselves are valid and stay exactly as entered — retry unchanged.
+                    reading_data["updated_at"] = datetime.utcnow().isoformat()
                     
                     # Retry the operation
                     if existing_reading:
@@ -715,6 +734,212 @@ async def create_daily_entry_cumulative(
     except Exception as e:
         logger.error(f"Error creating daily entry: {str(e)}")
         raise server_error(e, "Creating daily entry")
+
+def _reading_on(supabase_client, compressor_id: str, date_str: str) -> Optional[Dict[str, Any]]:
+    """The saved reading for one compressor on one date, or None."""
+    result = supabase_client.table(READINGS_TABLE).select("*")\
+        .eq("compressor_id", compressor_id).eq("date", date_str).execute()
+    return result.data[0] if result.data else None
+
+
+def _neighbour_reading(supabase_client, compressor_id: str, date_str: str, *, before: bool) -> Optional[Dict[str, Any]]:
+    """The nearest saved reading strictly before (or after) `date_str`, or None."""
+    query = supabase_client.table(READINGS_TABLE)\
+        .select("id,date,total_running_hours,total_loaded_hours,updated_at")\
+        .eq("compressor_id", compressor_id)
+    query = query.lt("date", date_str) if before else query.gt("date", date_str)
+    result = query.order("date", desc=before).limit(1).execute()
+    return result.data[0] if result.data else None
+
+
+@router.get("/readings/month", dependencies=[Depends(get_current_user)])
+async def get_readings_for_month(
+    month: str,
+    supabase_client = Depends(get_supabase),
+):
+    """One bounded fleet read for the Month grid.
+
+    Args:
+        month: Calendar month as YYYY-MM (Harare dates, as stored).
+
+    Returns:
+        Every tracked compressor with its predecessor reading before the month, its
+        in-month cumulative readings and its completed services. Loading it takes one
+        compressors query, one in-month readings query, one completed-services query,
+        and one single-row predecessor query per unit.
+    """
+    try:
+        start = datetime.strptime(f"{month}-01", "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid month. Use YYYY-MM.")
+    try:
+        month_end = start.replace(day=calendar.monthrange(start.year, start.month)[1])
+        units_result = supabase_client.table(COMPRESSORS_TABLE)\
+            .select("id,name,status,initial_total_running,initial_total_loaded,total_running_hours,total_loaded_hours")\
+            .order("created_at", desc=False).execute()
+        units = units_result.data or []
+        readings_result = supabase_client.table(READINGS_TABLE)\
+            .select("compressor_id,date,total_running_hours,total_loaded_hours,updated_at")\
+            .gte("date", start.isoformat()).lte("date", month_end.isoformat())\
+            .order("date", desc=False).execute()
+        by_unit: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for row in (readings_result.data or []):
+            by_unit[str(row.get("compressor_id"))].append(row)
+        completions_result = supabase_client.table(SERVICE_RECORDS_TABLE)\
+            .select("compressor_id,running_hours_at_service,service_type")\
+            .eq("is_completed", True).execute()
+        completions: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for row in (completions_result.data or []):
+            completions[str(row.get("compressor_id"))].append({
+                "at_hours": row.get("running_hours_at_service"),
+                "service_type": row.get("service_type"),
+            })
+        payload_units = []
+        for unit in units:
+            unit_id = str(unit.get("id"))
+            predecessor = _neighbour_reading(supabase_client, unit_id, start.isoformat(), before=True)
+            payload_units.append({
+                "compressor_id": unit.get("id"),
+                "name": unit.get("name"),
+                "status": unit.get("status"),
+                "initial_running": unit.get("initial_total_running"),
+                "initial_loaded": unit.get("initial_total_loaded"),
+                "predecessor": (
+                    {"date": predecessor.get("date"),
+                     "total_running_hours": predecessor.get("total_running_hours"),
+                     "total_loaded_hours": predecessor.get("total_loaded_hours")}
+                    if predecessor else None
+                ),
+                "readings": by_unit.get(unit_id, []),
+                "completions": completions.get(unit_id, []),
+            })
+        return {
+            "month": month,
+            "days_in_month": month_end.day,
+            "milestones": SERVICE_MILESTONES,
+            "units": payload_units,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error loading month readings: {str(e)}")
+        raise server_error(e, "Loading month readings")
+
+
+@router.post("/readings/day/batch", response_model=Dict[str, Any])
+async def save_day_readings(
+    request: DayBatchRequest,
+    supabase_client = Depends(get_supabase),
+    current_user: dict = Depends(get_current_user),
+):
+    """Save one date's cumulative meters for the whole fleet, row by row.
+
+    Each row gets its own outcome: saved; needs_correction (invalid or incompatible,
+    nothing written); or conflict (changed since the operator saw it, nothing written).
+    So a partly corrected day never looks like a fully saved one. Nothing is clamped,
+    and optional measurements (pressure, temperature, notes) are never touched.
+    """
+    if not validate_date_format(request.date):
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
+    date_obj = datetime.strptime(request.date, "%Y-%m-%d").date()
+    if date_obj > today_harare():
+        raise HTTPException(status_code=400, detail="Reading date cannot be in the future.")
+    if len(request.readings) > 250:
+        raise HTTPException(status_code=400, detail="Too many readings in one save.")
+    outcomes: List[Dict[str, Any]] = []
+    for row in request.readings:
+        outcome: Dict[str, Any] = {"compressor_id": row.compressor_id}
+        try:
+            unit_rows = supabase_client.table(COMPRESSORS_TABLE).select("*").eq("id", row.compressor_id).execute()
+            if not unit_rows.data:
+                outcomes.append({**outcome, "status": "needs_correction", "message": "That compressor is no longer in the register."})
+                continue
+            unit = unit_rows.data[0]
+            previous = _neighbour_reading(supabase_client, row.compressor_id, request.date, before=True)
+            if previous:
+                prev_running = previous.get("total_running_hours") or 0.0
+                prev_loaded = previous.get("total_loaded_hours") or 0.0
+                prev_label = f"the previous reading on {previous.get('date')}"
+            else:
+                prev_running = unit.get("initial_total_running") or 0.0
+                prev_loaded = unit.get("initial_total_loaded") or 0.0
+                prev_label = "the starting meter"
+            if math.isfinite(row.running) and row.running < prev_running:
+                outcomes.append({**outcome, "status": "needs_correction", "message": (
+                    f"Below {prev_label} ({prev_running} h). A lower meter needs review — check for a meter "
+                    "reset or replacement and record the evidence before changing it.")})
+                continue
+            if math.isfinite(row.loaded) and row.loaded < prev_loaded:
+                outcomes.append({**outcome, "status": "needs_correction", "message": (
+                    f"Loaded meter below {prev_label} ({prev_loaded} h). A lower meter needs review — check "
+                    "for a meter reset or replacement and record the evidence before changing it.")})
+                continue
+            problem = daily_hours_problem(prev_running, prev_loaded, row.running, row.loaded)
+            if problem:
+                outcomes.append({**outcome, "status": "needs_correction", "message": problem})
+                continue
+            existing = _reading_on(supabase_client, row.compressor_id, request.date)
+            if row.expected_updated_at is not None and (
+                existing is None or str(existing.get("updated_at")) != str(row.expected_updated_at)
+            ):
+                outcomes.append({**outcome, "status": "conflict", "message": (
+                    "This reading changed since you opened it. Reload the day before saving over it.")})
+                continue
+            following = _neighbour_reading(supabase_client, row.compressor_id, request.date, before=False)
+            if following and (row.running > (following.get("total_running_hours") or 0.0)
+                              or row.loaded > (following.get("total_loaded_hours") or 0.0)):
+                outcomes.append({**outcome, "status": "needs_correction", "message": (
+                    f"Above the next saved reading on {following.get('date')} — correct one of them.")})
+                continue
+            daily_running = round(row.running - prev_running, 2)
+            daily_loaded = round(row.loaded - prev_loaded, 2)
+            now = datetime.utcnow().isoformat()
+            meter_fields = {
+                "total_running_hours": row.running,
+                "total_loaded_hours": row.loaded,
+                "daily_running_hours": daily_running,
+                "daily_loaded_hours": daily_loaded,
+                "efficiency": calculate_efficiency(daily_running, daily_loaded),
+                "updated_at": now,
+            }
+            if existing:
+                supabase_client.table(READINGS_TABLE).update(meter_fields).eq("id", existing["id"]).execute()
+                saved_id = existing["id"]
+            else:
+                new_row = {"id": str(uuid.uuid4()), "compressor_id": row.compressor_id,
+                           "date": request.date, "created_at": now, **meter_fields}
+                supabase_client.table(READINGS_TABLE).insert(new_row).execute()
+                saved_id = new_row["id"]
+            note = None
+            if following:
+                next_running = round((following.get("total_running_hours") or 0.0) - row.running, 2)
+                next_loaded = round((following.get("total_loaded_hours") or 0.0) - row.loaded, 2)
+                if next_running >= 0 and next_loaded >= 0 and next_loaded <= next_running:
+                    supabase_client.table(READINGS_TABLE).update({
+                        "daily_running_hours": next_running,
+                        "daily_loaded_hours": next_loaded,
+                        "efficiency": calculate_efficiency(next_running, next_loaded),
+                        "updated_at": now,
+                    }).eq("id", following["id"]).execute()
+                else:
+                    note = (f"Saved, but the reading on {following.get('date')} no longer fits these "
+                            "meters and needs review.")
+            latest = _neighbour_reading(supabase_client, row.compressor_id, "9999-12-31", before=True)
+            if latest and latest.get("date") == request.date:
+                supabase_client.table(COMPRESSORS_TABLE).update({
+                    "total_running_hours": row.running,
+                    "total_loaded_hours": row.loaded,
+                    "updated_at": now,
+                }).eq("id", row.compressor_id).execute()
+            await check_and_update_service_due(row.compressor_id, row.running, supabase_client)
+            outcomes.append({**outcome, "status": "saved", "running": row.running, "loaded": row.loaded,
+                             "updated_at": now, "id": saved_id, **({"message": note} if note else {})})
+        except Exception as row_error:
+            logger.error(f"Error saving day reading for {row.compressor_id}: {str(row_error)}")
+            outcomes.append({**outcome, "status": "error",
+                             "message": "This save was not confirmed. Reload the day to check what was saved."})
+    return {"success": True, "date": request.date, "outcomes": outcomes}
+
 
 @router.get("/readings/{compressor_id}", dependencies=[Depends(get_current_user)])
 async def get_compressor_readings(

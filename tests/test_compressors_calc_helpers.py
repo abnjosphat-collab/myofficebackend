@@ -1,7 +1,7 @@
 # tests/test_compressors_calc_helpers.py — the pure calc functions behind compressor
 # maintenance tracking (calculate_efficiency, get_service_urgency,
 # generate_service_intervals, calculate_daily_hours, validate_date_format,
-# ensure_valid_daily_hours). compressors.py was 24% covered with no test file at all;
+# daily_hours_problem). compressors.py was 24% covered with no test file at all;
 # these six are DB-free and drive real maintenance decisions (when a compressor's next
 # service is due, how urgently) — aimed at the actual failure modes (div-by-zero,
 # reversed meter readings, out-of-range loaded-vs-running hours) rather than
@@ -9,7 +9,7 @@
 
 from app.routers.compressors import (
     calculate_efficiency, get_service_urgency, generate_service_intervals,
-    calculate_daily_hours, validate_date_format, ensure_valid_daily_hours, ServiceUrgency,
+    calculate_daily_hours, validate_date_format, daily_hours_problem, ServiceUrgency,
 )
 
 
@@ -129,26 +129,26 @@ def test_empty_string_rejected():
     assert validate_date_format("") is False
 
 
-# ─── ensure_valid_daily_hours ───────────────────────────────────────────────────────
+# ─── daily_hours_problem ────────────────────────────────────────────────────────────
 
-def test_ensure_valid_normal_case_recomputes_total():
-    running, loaded, total = ensure_valid_daily_hours(
-        daily_running=8, daily_loaded=6, current_total_loaded=999, previous_total_loaded=100)
-    assert (running, loaded, total) == (8, 6, 106)
+def test_daily_problem_none_for_a_valid_reading():
+    assert daily_hours_problem(100, 80, 108, 86) is None
 
 
-def test_ensure_valid_clamps_loaded_to_running():
-    # A logged/estimated loaded-hours figure can't exceed the running hours it's a
-    # subset of.
-    running, loaded, total = ensure_valid_daily_hours(
-        daily_running=5, daily_loaded=8, current_total_loaded=0, previous_total_loaded=50)
-    assert (running, loaded, total) == (5, 5, 55)
+def test_daily_problem_rejects_loaded_increase_above_running_increase():
+    # The old clamp silently rewrote the loaded total here; the reading must be
+    # rejected instead so the operator corrects the meters they actually saw.
+    problem = daily_hours_problem(100, 80, 105, 95)
+    assert problem is not None and "exceed the hours run" in problem
 
 
-def test_ensure_valid_negative_running_hours_floors_both_to_zero():
-    # daily_loaded is first clamped against the (still-negative) daily_running, THEN
-    # both are floored to 0 — documents the actual clamp order, since floor-then-clamp
-    # would give a different (wrong) result here.
-    running, loaded, total = ensure_valid_daily_hours(
-        daily_running=-3, daily_loaded=2, current_total_loaded=0, previous_total_loaded=10)
-    assert (running, loaded, total) == (0, 0, 10)
+def test_daily_problem_rejects_negative_and_non_finite():
+    assert "negative" in daily_hours_problem(0, 0, -1, 0)
+    assert "numbers" in daily_hours_problem(0, 0, float("inf"), 0)
+    assert "numbers" in daily_hours_problem(0, 0, 10, float("nan"))
+
+
+def test_daily_problem_rejects_loaded_above_running_and_regressions():
+    assert "exceed the running meter" in daily_hours_problem(0, 0, 10, 12)
+    assert "less than the previous total" in daily_hours_problem(100, 80, 90, 86)
+    assert "less than the previous total" in daily_hours_problem(100, 80, 108, 70)

@@ -130,19 +130,20 @@ async def test_current_loaded_below_previous_reading_is_400():
     assert "previous reading's total" in exc.value.detail
 
 
-async def test_loaded_hours_exceeding_running_hours_gets_clamped():
-    # A bad/estimated reading claims more loaded hours than running hours for the day —
-    # ensure_valid_daily_hours must clamp loaded down to running and recompute the total.
+async def test_loaded_hours_exceeding_running_hours_is_rejected_not_clamped():
+    # A bad/estimated reading claims more loaded hours than running hours for the day.
+    # The old clamp silently rewrote the loaded total; the save is now rejected and
+    # nothing is stored, so the operator corrects the meters they actually saw.
     fake = FakeSupabase({
         COMPRESSORS_TABLE: [_compressor()],
         READINGS_TABLE: [_reading(date="2024-01-14", total_running_hours=100.0, total_loaded_hours=80.0)],
     })
     req = DailyUpdateRequest(compressor_id="c1", date="2024-01-15", current_total_running=105.0, current_total_loaded=95.0)
-    result = await create_daily_entry_cumulative(request=req, supabase_client=fake, current_user={})
-    # daily_running = 5, daily_loaded would be 15 -> clamped to 5
-    assert result["data"]["daily_running_hours"] == 5.0
-    assert result["data"]["daily_loaded_hours"] == 5.0
-    assert result["data"]["total_loaded_hours"] == 85.0  # previous (80) + clamped daily (5)
+    with pytest.raises(HTTPException) as exc:
+        await create_daily_entry_cumulative(request=req, supabase_client=fake, current_user={})
+    assert exc.value.status_code == 400
+    assert "exceed the hours run" in exc.value.detail
+    assert len(fake.state.tables[READINGS_TABLE]) == 1  # only the previous reading; nothing clamped-and-stored
 
 
 # ─── existing reading for the same date gets updated, not duplicated ────────────────
@@ -185,8 +186,8 @@ async def test_backdated_entry_does_not_overwrite_compressor_current_totals():
 
 async def test_check_constraint_violation_retries_and_succeeds():
     # A day where the compressor ran but was never loaded (daily_loaded == 0 exactly) is
-    # valid at the app-validation layer (ensure_valid_daily_hours only floors negatives
-    # to zero — it does not forbid zero) but can still trip a stricter DB CHECK
+    # valid at the app-validation layer (daily_hours_problem accepts a zero change) but
+    # can still trip a stricter DB CHECK
     # constraint that requires daily_loaded_hours to be strictly positive. This is the
     # one legitimate way to reach the retry branch without also tripping the earlier
     # "current total can't be less than previous total" validation (which would fire
@@ -403,7 +404,7 @@ async def test_recalculate_skips_reading_with_no_predecessor_at_all():
     assert unchanged["daily_running_hours"] == 999  # left untouched -- the `continue` fired
 
 
-async def test_recalculate_clamps_loaded_hours_exceeding_running_hours():
+async def test_recalculate_leaves_incompatible_reading_untouched_not_clamped():
     fake = FakeSupabase({READINGS_TABLE: [
         _reading(id="anchor", date="2024-01-10", total_running_hours=100.0, total_loaded_hours=80.0),
         _reading(id="next", date="2024-01-11", total_running_hours=105.0, total_loaded_hours=95.0,
@@ -411,9 +412,10 @@ async def test_recalculate_clamps_loaded_hours_exceeding_running_hours():
     ]})
     await recalculate_subsequent_readings("c1", "2024-01-10", fake)
     updated = [r for r in fake.state.tables[READINGS_TABLE] if r["id"] == "next"][0]
-    # daily_running = 5, daily_loaded would be 15 -> clamped down to 5
-    assert updated["daily_running_hours"] == 5
-    assert updated["daily_loaded_hours"] == 5
+    # daily_running = 5, daily_loaded would be 15 -> incompatible, so the stored row is
+    # left exactly as it was for a person to review instead of being clamped onto 5/5.
+    assert updated["daily_running_hours"] == 0
+    assert updated["daily_loaded_hours"] == 0
 
 
 async def test_recalculate_swallows_exceptions_instead_of_raising():
