@@ -453,9 +453,10 @@ async def save_vehicle_day_readings(request: DayBatchRequest, current_user: dict
                 inserted = supabase.table("vehicle_readings").insert(
                     {"vehicle_id": row.vehicle_id, "reading_date": request.date,
                      "recorded_by": actor_name(), **fields}).execute()
-                if not inserted.data:
+                inserted_rows = cast(list[dict], inserted.data or [])
+                if not inserted_rows:
                     raise RuntimeError("Insert returned no row")
-                saved_id = inserted.data[0].get("id")
+                saved_id = inserted_rows[0].get("id")
                 saved_km, saved_hours = row.odometer_km, row.engine_hours
             outcomes.append({**outcome, "status": "saved", "id": saved_id,
                              "odometer_km": saved_km, "engine_hours": saved_hours})
