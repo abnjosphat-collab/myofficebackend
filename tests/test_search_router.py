@@ -152,6 +152,26 @@ def test_scoped_equipment_follows_section(monkeypatch):
     assert body["equipment"] == []
 
 
+def test_people_ranked_exact_beats_prefix_beats_substring(monkeypatch):
+    store = _store()
+    store["employees"] = [
+        _employee(21, "Usama", "Khan", "C2101"),
+        _employee(22, "Samantha", "Reed", "C2102"),
+        _employee(23, "Sam", "Zulu", "C2103"),
+    ]
+    client = _client(monkeypatch, store)
+    body = client.get("/api/search", params={"q": "sam"}).json()
+    assert [p["label"] for p in body["people"]] == ["Sam Zulu", "Samantha Reed", "Usama Khan"]
+
+
+def test_people_match_section_and_department(monkeypatch):
+    client = _client(monkeypatch)
+    body = client.get("/api/search", params={"q": "planning"}).json()
+    assert [p["label"] for p in body["people"]] == ["Josphat Dandira"]
+    body = client.get("/api/search", params={"q": "engineering"}).json()
+    assert "Josphat Dandira" in [p["label"] for p in body["people"]]
+
+
 def test_equipment_group_limit(monkeypatch):
     store = _store()
     store["equipment"] = [

@@ -15,6 +15,10 @@ from app.supabase_client import supabase
 router = APIRouter()
 
 GROUP_LIMIT = 6
+# People are fetched as a bounded candidate pool and ranked in Python
+# (exact code > name prefix > name contains > designation/department/section),
+# so the right person surfaces inside GROUP_LIMIT instead of whoever sorts first.
+PEOPLE_POOL = 40
 
 
 def _term(q: str) -> str:
@@ -39,6 +43,32 @@ def _tokens(term: str) -> list[str]:
     return search_terms(term) or [term]
 
 
+def _people_score(row: dict, term: str, tokens: list[str]) -> int:
+    """Relevance of one candidate row for the term (higher is better): an exact
+    employee-number match beats a code prefix, which beats a full-name match,
+    a name-part prefix, a name substring, then designation/department/section."""
+    t = term.strip().lower()
+    code = str(row.get("employee_id") or "").strip().lower()
+    name = " ".join(p for p in [row.get("first_name"), row.get("last_name")] if p).strip().lower()
+    parts = name.split()
+    if code and t and code == t:
+        return 100
+    if code and t and code.startswith(t):
+        return 80
+    if name and (name == t or name == " ".join(reversed(t.split()))):
+        return 70
+    if any(part == tok for part in parts for tok in tokens):
+        return 60
+    if any(part.startswith(tok) for part in parts for tok in tokens):
+        return 50
+    if name and all(tok in name for tok in tokens):
+        return 40
+    haystack = " ".join(str(row.get(k) or "") for k in ("designation", "department", "section")).lower()
+    if any(tok in haystack for tok in tokens):
+        return 20
+    return 10
+
+
 def _people(term: str, user: dict) -> list[dict]:
     """Active people matching the term, scoped as the personnel register is.
 
@@ -47,17 +77,21 @@ def _people(term: str, user: dict) -> list[dict]:
         user: The signed-in viewer (scope source).
 
     Returns:
-        Up to GROUP_LIMIT hits with label/sublabel for the shell search.
+        Up to GROUP_LIMIT hits ranked by relevance (see _people_score), then
+        by surname, with label/sublabel for the shell search.
     """
+    tokens = _tokens(term)
     query = supabase.table("employees").select(
-        "id,employee_id,first_name,last_name,designation,department,archived"
+        "id,employee_id,first_name,last_name,designation,department,section,archived"
     )
-    # Every token must match some name part (full names in either order work).
-    for tok in _tokens(term):
+    # Every token must match somewhere (name, code, designation, department or
+    # section), so a full name in either order — or a section name — finds people.
+    for tok in tokens:
         pattern = ilike_value(tok)
         query = query.or_(
             f"first_name.ilike.{pattern},last_name.ilike.{pattern},"
-            f"employee_id.ilike.{pattern},designation.ilike.{pattern}"
+            f"employee_id.ilike.{pattern},designation.ilike.{pattern},"
+            f"department.ilike.{pattern},section.ilike.{pattern}"
         )
     # Archived rows never crowd out live ones: filtered in SQL, before LIMIT.
     query = query.or_("archived.is.null,archived.eq.false")
@@ -67,20 +101,22 @@ def _people(term: str, user: dict) -> list[dict]:
         # of an unscoped viewer's results (they were leaking into shell
         # search while the register itself hid them).
         query = exclude_separate_departments(query)
-    query = query.order("last_name", desc=False).order("first_name", desc=False).limit(GROUP_LIMIT)
+    query = query.order("last_name", desc=False).order("first_name", desc=False).limit(PEOPLE_POOL)
     rows = cast(list[dict], query.execute().data or [])
+    live = [row for row in rows if row.get("archived") is not True]
+    live.sort(key=lambda row: (
+        -_people_score(row, term, tokens),
+        str(row.get("last_name") or "").lower(),
+        str(row.get("first_name") or "").lower(),
+    ))
     out: list[dict] = []
-    for row in rows:
-        if row.get("archived") is True:
-            continue
+    for row in live[:GROUP_LIMIT]:
         label = " ".join(p for p in [row.get("first_name"), row.get("last_name")] if p).strip()
         bits = [b for b in [row.get("employee_id"), row.get("designation")] if b]
         out.append({
             "id": row.get("id"), "label": label, "sublabel": " · ".join(bits),
             "department": row.get("department"),
         })
-        if len(out) >= GROUP_LIMIT:
-            break
     return out
 
 
