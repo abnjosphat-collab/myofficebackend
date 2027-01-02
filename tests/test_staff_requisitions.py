@@ -1,6 +1,8 @@
 # tests/test_staff_requisitions.py — staff requisition register: draft capture
 # with unknowns allowed, server validation, issue gate, immutable paper
 # sign-off record, locked G.M. decision, version-guarded saves, scope.
+from datetime import date
+
 import pytest
 from fastapi import HTTPException
 
@@ -108,7 +110,7 @@ async def test_create_draft_keeps_lines_and_unknowns(fake):
         budget_lines=[{"position": "Fitter", "budgeted": 6, "employed": None, "vacancies": None}],
     ), current_user=USER)
     insert = [c for c in fake["calls"] if c["table"] == "staff_requisitions" and c["op"] == "insert"][0]["payload"]
-    assert insert["staff_ref"] == "SRF-2026-0008"
+    assert insert["staff_ref"] == f"SRF-{date.today().year}-0008"  # ref year follows the run date
     budget_insert = [c for c in fake["calls"] if c["table"] == "staff_requisition_budget_lines" and c["op"] == "insert"][0]["payload"]
     assert budget_insert[0]["employed"] is None  # missing stays missing, never invented as zero
     assert budget_insert[0]["vacancies"] is None
