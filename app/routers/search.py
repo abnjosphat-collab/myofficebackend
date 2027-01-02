@@ -82,7 +82,7 @@ def _people(term: str, user: dict) -> list[dict]:
     """
     tokens = _tokens(term)
     query = supabase.table("employees").select(
-        "id,employee_id,first_name,last_name,designation,department,section,archived"
+        "id,employee_id,first_name,last_name,designation,department,section,phone,email,archived"
     )
     # Every token must match somewhere (name, code, designation, department or
     # section), so a full name in either order — or a section name — finds people.
@@ -115,7 +115,9 @@ def _people(term: str, user: dict) -> list[dict]:
         bits = [b for b in [row.get("employee_id"), row.get("designation")] if b]
         out.append({
             "id": row.get("id"), "label": label, "sublabel": " · ".join(bits),
-            "department": row.get("department"),
+            "employee_id": row.get("employee_id"), "designation": row.get("designation"),
+            "department": row.get("department"), "section": row.get("section"),
+            "phone": row.get("phone"), "email": row.get("email"),
         })
     return out
 

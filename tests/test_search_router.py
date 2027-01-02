@@ -164,6 +164,18 @@ def test_people_ranked_exact_beats_prefix_beats_substring(monkeypatch):
     assert [p["label"] for p in body["people"]] == ["Sam Zulu", "Samantha Reed", "Usama Khan"]
 
 
+def test_people_hit_carries_quick_view_details(monkeypatch):
+    client = _client(monkeypatch)
+    body = client.get("/api/search", params={"q": "c1165"}).json()
+    hit = body["people"][0]
+    assert hit["label"] == "Josphat Dandira"
+    assert hit["employee_id"] == "C1165"
+    assert hit["designation"] == "Fitter"
+    assert hit["department"] == "Engineering"
+    assert hit["section"] == "Planning"
+    assert "phone" in hit and "email" in hit
+
+
 def test_people_match_section_and_department(monkeypatch):
     client = _client(monkeypatch)
     body = client.get("/api/search", params={"q": "planning"}).json()
