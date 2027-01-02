@@ -11,6 +11,10 @@ States: "due" (a dimension is at or past its limit), "soon" (within 10% of a km/
 interval, or within 30 days on the months dimension), "ok", "no_reading" (plan exists
 but no odometer/hours reading recorded yet), "no_plan" (no service plan for the type).
 Licence/roadworthy days are reported alongside; they never drive the service state.
+
+A missing meter never hides a confirmed calendar limit: when both meters are missing
+but the months dimension is already due, the state stays "due" by months; otherwise
+"no_reading" stands (with the calendar remainder still reported) until a reading lands.
 """
 from datetime import date, datetime
 from typing import Optional
@@ -140,8 +144,12 @@ def compute_status(vehicle: dict, latest_reading: Optional[dict], latest_service
     })
 
     if current_km is None and current_hours is None and (km_interval or hours_interval):
-        result["state"] = "no_reading"
-        return result
+        # Missing meters must not hide a calendar limit that is already due.
+        if months_state != "due":
+            result["state"] = "no_reading"
+            if months_state == "soon":
+                result["worst_dimension"] = "months"  # the calendar reason stays visible
+            return result
 
     ranked = [("km", km_state, km_pct), ("hours", hours_state, hours_pct), ("months", months_state, months_pct)]
     live = [(name, st, pct) for name, st, pct in ranked if st]
