@@ -270,7 +270,10 @@ def _eq(**over):
     return row
 
 
-async def test_history_endpoint_answers_the_computed_shape(patch_supabase):
+async def test_history_endpoint_answers_the_computed_shape(patch_supabase, monkeypatch):
+    # Pin the endpoint clock to the fixture's TODAY: the real today rolls the
+    # trailing window past the 2026 rows and the hand-checked measures drift.
+    monkeypatch.setattr(eq_mod, "today_harare", lambda: TODAY)
     orders, breakdowns, schedules = _history_fixture()
     patch_supabase(equipment=[_eq()], work_orders=orders, breakdowns=breakdowns, schedules=schedules)
     got = await get_equipment_history(7, current_user={"user_id": "u1"})
